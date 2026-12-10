@@ -88,6 +88,7 @@ export interface BootstrapPayload {
   hasMoreHistory: boolean;
   loadedAt: string;
   serverAppsScriptConfigured: boolean;
+  hasCustomSpreadsheetTarget?: boolean;
   revision?: string;
 }
 

@@ -46,6 +46,11 @@ export async function postToAppsScript<T extends AppsScriptResponse>(
   options?: PostAppsScriptOptions,
 ): Promise<T> {
   const targetUrl = resolveActiveAppsScriptUrl(appsScriptUrl);
+  if (!isValidAppsScriptUrl(targetUrl)) {
+    throw new Error(
+      'URL Web App Apps Script belum diatur. Buka "Setup Apps Script" dan tempel URL Web App (/exec) Anda terlebih dahulu.',
+    );
+  }
 
   let res: Response;
   try {

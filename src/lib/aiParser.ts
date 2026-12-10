@@ -87,3 +87,73 @@ export async function parseTransactionsWithAI(
     ? items.map((item) => ({ ...item, aiModel: lastUsedAiApi }))
     : items;
 }
+
+export interface CustomizeAppearanceChatItem {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export async function customizeAppearanceWithAI<TSettings extends Record<string, unknown>, TPatch>(params: {
+  prompt: string;
+  currentSettings: TSettings;
+  history?: CustomizeAppearanceChatItem[];
+  appsScriptUrl?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  reply: string;
+  resetToDefault: boolean;
+  patch: TPatch;
+  usedApi?: string;
+}> {
+  const cleanPrompt = params.prompt.trim();
+  if (!cleanPrompt) {
+    throw new Error('Tulis permintaan tampilan terlebih dahulu.');
+  }
+
+  const data = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    reply?: string;
+    resetToDefault?: boolean;
+    patch?: TPatch;
+    usedApi?: string;
+    error?: string;
+  }>(
+    params.appsScriptUrl,
+    {
+      action: 'customizeAppearance',
+      token: getInMemorySessionToken(),
+      prompt: cleanPrompt,
+      currentSettings: params.currentSettings,
+      history: (params.history || []).slice(-4),
+    },
+    { signal: params.signal },
+  );
+
+  if (data.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      data.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (data.ok !== true || data.error) {
+    const rawErr = String(data.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Asisten Tampilan AI membutuhkan pembaruan kode Apps Script terbaru. Salin kode terbaru dari menu Pengaturan > Koneksi Apps Script lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal memproses perubahan tampilan melalui AI.');
+  }
+
+  return {
+    reply:
+      typeof data.reply === 'string' && data.reply.trim()
+        ? data.reply.trim()
+        : 'Tampilan berhasil diperbarui.',
+    resetToDefault: Boolean(data.resetToDefault),
+    patch: (data.patch && typeof data.patch === 'object' ? data.patch : {}) as TPatch,
+    usedApi: typeof data.usedApi === 'string' ? data.usedApi.trim() : undefined,
+  };
+}

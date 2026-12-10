@@ -43,6 +43,7 @@ interface CachedSpreadsheetData {
   loadedAt: string;
   spreadsheetTitle: string;
   spreadsheetId: string;
+  hasCustomSpreadsheetTarget: boolean;
   categories: CategoryCatalog;
   overallSummary: OverallSummary;
   transactions: TransactionRecord[];
@@ -88,6 +89,7 @@ interface ReadAllResponse {
   revision?: string;
   spreadsheetTitle?: string;
   spreadsheetId?: string;
+  hasCustomSpreadsheetTarget?: boolean;
   categoryRows?: string[][];
   expenseRows?: string[][];
   incomeRows?: string[][];
@@ -131,6 +133,7 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
   revision?: string;
   spreadsheetTitle: string;
   spreadsheetId: string;
+  hasCustomSpreadsheetTarget: boolean;
   categoryRows: string[][];
   expenseRows: string[][];
   incomeRows: string[][];
@@ -158,10 +161,8 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
         typeof res.spreadsheetTitle === 'string' && res.spreadsheetTitle.trim()
           ? res.spreadsheetTitle.trim()
           : 'Spreadsheet Keuangan',
-      spreadsheetId:
-        typeof res.spreadsheetId === 'string' && res.spreadsheetId.trim()
-          ? res.spreadsheetId.trim()
-          : TARGET_SPREADSHEET_ID,
+      spreadsheetId: '',
+      hasCustomSpreadsheetTarget: Boolean(res.hasCustomSpreadsheetTarget),
       categoryRows: Array.isArray(res.categoryRows) ? res.categoryRows : [],
       expenseRows: Array.isArray(res.expenseRows) ? res.expenseRows : [],
       incomeRows: Array.isArray(res.incomeRows) ? res.incomeRows : [],
@@ -173,6 +174,12 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
     throw new Error(res.error || 'Gagal membaca data dari Apps Script.');
   }
 
+  if (!TARGET_SPREADSHEET_ID) {
+    throw new Error(
+      'Kode Apps Script Anda masih versi lama. Salin kode terbaru dari menu "Setup Apps Script" lalu Deploy New Version.',
+    );
+  }
+
   const [expenseRows, incomeRows, categoryRows] = await Promise.all([
     fetchPublicSheetCsv(TARGET_SPREADSHEET_ID, EXPENSE_SHEET_TITLE),
     fetchPublicSheetCsv(TARGET_SPREADSHEET_ID, INCOME_SHEET_TITLE),
@@ -181,7 +188,8 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
 
   return {
     spreadsheetTitle: 'Spreadsheet Keuangan',
-    spreadsheetId: TARGET_SPREADSHEET_ID,
+    spreadsheetId: '',
+    hasCustomSpreadsheetTarget: false,
     categoryRows,
     expenseRows,
     incomeRows,
@@ -241,6 +249,7 @@ async function loadAndCacheSpreadsheet(
       loadedAt: new Date().toISOString(),
       spreadsheetTitle: matrices.spreadsheetTitle,
       spreadsheetId: matrices.spreadsheetId,
+      hasCustomSpreadsheetTarget: matrices.hasCustomSpreadsheetTarget,
       categories,
       overallSummary,
       transactions,
@@ -285,6 +294,7 @@ export async function loadBootstrapData(
     hasMoreHistory: initialTransactions.length < cached.transactions.length,
     loadedAt: cached.loadedAt,
     serverAppsScriptConfigured: true,
+    hasCustomSpreadsheetTarget: cached.hasCustomSpreadsheetTarget,
     revision: cached.revision,
   };
 }
@@ -548,5 +558,94 @@ export async function restoreFromLogEntry(
   clearSheetCache();
   return {
     message: res.message || 'Data berhasil dipulihkan dari log.',
+  };
+}
+
+export async function setSpreadsheetConfigInAppsScript(
+  appsScriptUrl: string | undefined,
+  spreadsheetId: string,
+): Promise<{
+  spreadsheetTitle: string;
+  hasCustomSpreadsheetTarget: boolean;
+  createdSheets: string[];
+}> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    spreadsheetTitle?: string;
+    hasCustomSpreadsheetTarget?: boolean;
+    createdSheets?: string[];
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'setSpreadsheetConfig',
+    spreadsheetId: spreadsheetId.trim(),
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur hubungkan Spreadsheet baru membutuhkan kode Apps Script terbaru. Salin kode terbaru dari menu Koneksi Apps Script lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal menghubungkan Spreadsheet tujuan.');
+  }
+
+  clearSheetCache();
+  return {
+    spreadsheetTitle: res.spreadsheetTitle || 'Spreadsheet Keuangan',
+    hasCustomSpreadsheetTarget: Boolean(res.hasCustomSpreadsheetTarget),
+    createdSheets: Array.isArray(res.createdSheets) ? res.createdSheets : [],
+  };
+}
+
+export async function initializeSheetsInAppsScript(
+  appsScriptUrl: string | undefined,
+): Promise<{
+  spreadsheetTitle: string;
+  createdSheets: string[];
+}> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    spreadsheetTitle?: string;
+    createdSheets?: string[];
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'initializeSheets',
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur pembuatan sheet otomatis membutuhkan kode Apps Script terbaru. Salin kode terbaru lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal memeriksa atau membuat sheet otomatis.');
+  }
+
+  clearSheetCache();
+  return {
+    spreadsheetTitle: res.spreadsheetTitle || 'Spreadsheet Keuangan',
+    createdSheets: Array.isArray(res.createdSheets) ? res.createdSheets : [],
   };
 }

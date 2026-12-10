@@ -1,12 +1,17 @@
 // 1. Atur sandi masuk web di Script Properties (ACCESS_PASSWORD) atau ubah variabel di bawah ini:
 var ACCESS_PASSWORD = 'GANTI_SANDI_ANDA';
-// 2. Untuk fitur Input Teks AI, tambahkan GEMINI_API_KEY di Project Settings > Script Properties.
-// 3. (Opsional) Bot Telegram: isi TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID di Script Properties,
+// 2. Untuk fitur Input Teks AI & Asisten Tampilan AI, tambahkan GEMINI_API_KEY di Project Settings > Script Properties.
+// 3. (Opsional) Anda dapat menentukan TARGET_SPREADSHEET_ID di Script Properties atau lewat menu Pengaturan -> Sheet & Log.
+// 4. (Opsional) Bot Telegram: isi TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID di Script Properties,
 //    lalu jalankan "aktifkanWebhookTelegram" (dengan Cloudflare Worker) atau "aktifkanPollingTelegram".
-// 4. Setelah tempel kode ini, pilih fungsi "izinkanAksesAI" lalu klik Run (1x) untuk memberi izin UrlFetchApp.
+// 5. Setelah tempel kode ini, pilih fungsi "izinkanAksesAI" lalu klik Run (1x) untuk memberi izin SpreadsheetApp & UrlFetchApp.
 
 function izinkanAksesAI() {
-  SpreadsheetApp.getActiveSpreadsheet().getName();
+  var ss = getTargetSpreadsheet_();
+  if (ss) {
+    ss.getName();
+    ensureRequiredSheetsAndColumns_(ss);
+  }
   UrlFetchApp.fetch('https://generativelanguage.googleapis.com/', { muteHttpExceptions: true });
   Logger.log('Izin SpreadsheetApp dan UrlFetchApp aktif.');
 }
@@ -67,6 +72,33 @@ function getConfiguredSettingsPassword_() {
 function isAuthDisabled_() {
   var propVal = String(getScriptPropsMap()['AUTH_DISABLED'] || '').trim().toLowerCase();
   return propVal === 'true' || propVal === '1' || propVal === 'yes' || propVal === 'nonaktif';
+}
+
+function isSettingsAuthDisabled_() {
+  var propVal = String(getScriptPropsMap()['SETTINGS_AUTH_DISABLED'] || '').trim().toLowerCase();
+  return propVal === 'true' || propVal === '1' || propVal === 'yes' || propVal === 'nonaktif';
+}
+
+function extractSpreadsheetId_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return '';
+  var m = s.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (m && m[1]) return m[1];
+  if (/^[a-zA-Z0-9-_]{20,120}$/.test(s)) return s;
+  return '';
+}
+
+function getTargetSpreadsheet_() {
+  var targetId = extractSpreadsheetId_(getScriptPropsMap()['TARGET_SPREADSHEET_ID']);
+  if (targetId) {
+    try {
+      return SpreadsheetApp.openById(targetId);
+    } catch (openErr) {
+      Logger.log('Gagal membuka TARGET_SPREADSHEET_ID: ' + String((openErr && openErr.message) || openErr));
+      throw new Error('Tidak dapat membuka Spreadsheet tujuan. Pastikan ID Spreadsheet benar dan akun Google pemilik Apps Script memiliki akses edit.');
+    }
+  }
+  return SpreadsheetApp.getActiveSpreadsheet();
 }
 
 function getGeminiApiKey() {
@@ -166,6 +198,90 @@ function readTopSheetDisplayRows(ss, sheetName, colCount, maxRows) {
   if (lastRow < 1) return [];
   var count = maxRows && lastRow > maxRows ? maxRows : lastRow;
   return sheet.getRange(1, 1, count, colCount).getDisplayValues();
+}
+
+function ensureSingleSheetWithHeaders_(ss, sheetName, headers, colWidths, defaultSeedRows) {
+  var sheet = findSheet(ss, sheetName);
+  var createdOrInitialized = false;
+  var wasBrandNew = false;
+
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+    createdOrInitialized = true;
+    wasBrandNew = true;
+  }
+
+  var lastRow = sheet.getLastRow();
+  var needsHeader = lastRow < 1;
+  if (!needsHeader) {
+    var firstRow = sheet.getRange(1, 1, 1, headers.length).getDisplayValues()[0] || [];
+    var hasAny = false;
+    for (var i = 0; i < firstRow.length; i++) {
+      if (String(firstRow[i] || '').trim() !== '') {
+        hasAny = true;
+        break;
+      }
+    }
+    if (!hasAny) {
+      needsHeader = true;
+    }
+  }
+
+  if (needsHeader) {
+    var hdrRange = sheet.getRange(1, 1, 1, headers.length);
+    hdrRange.setValues([headers]);
+    hdrRange
+      .setFontWeight('bold')
+      .setBackground('#F1F5F9')
+      .setFontColor('#0F172A')
+      .setVerticalAlignment('middle');
+    sheet.setFrozenRows(1);
+    if (Array.isArray(colWidths)) {
+      for (var w = 0; w < colWidths.length; w++) {
+        sheet.setColumnWidth(w + 1, colWidths[w]);
+      }
+    }
+    if (wasBrandNew && Array.isArray(defaultSeedRows) && defaultSeedRows.length > 0) {
+      sheet.getRange(2, 1, defaultSeedRows.length, headers.length).setValues(defaultSeedRows);
+    }
+    createdOrInitialized = true;
+  } else if (sheet.getFrozenRows() < 1) {
+    sheet.setFrozenRows(1);
+  }
+
+  return createdOrInitialized;
+}
+
+function ensureRequiredSheetsAndColumns_(ss) {
+  var targetSs = ss || getTargetSpreadsheet_();
+  if (!targetSs) return [];
+  var created = [];
+
+  var defaultCategories = [
+    ['Makan & Minum', 'makan, minum, jajan, kopi, resto, warung, sarapan, makan siang, makan malam'],
+    ['Transportasi', 'bensin, parkir, tol, ojol, grab, gojek, servis kendaraan, tiket'],
+    ['Kebutuhan Pokok', 'belanja bulanan, sembako, beras, sabun, galon, gas, listrik, air, internet'],
+    ['Lainnya', 'keperluan umum atau lainnya yang tidak termasuk kategori di atas']
+  ];
+
+  if (ensureSingleSheetWithHeaders_(targetSs, 'KATEGORI', ['kategori', 'keterangan kategori'], [180, 360], defaultCategories)) {
+    created.push('KATEGORI');
+  }
+  if (ensureSingleSheetWithHeaders_(targetSs, 'input PENGELUARAN', ['TANGGAL', 'KETERANGAN', 'KATEGORI', 'PENGELUARAN'], [130, 260, 170, 150], null)) {
+    created.push('input PENGELUARAN');
+  }
+  if (ensureSingleSheetWithHeaders_(targetSs, 'input PEMASUKAN', ['TANGGAL', 'KETERANGAN', 'NOMINAL'], [130, 280, 160], null)) {
+    created.push('input PEMASUKAN');
+  }
+
+  var logBefore = findSheet(targetSs, LOG_SHEET_NAME);
+  var logHadRows = Boolean(logBefore && logBefore.getLastRow() > 0);
+  ensureLogDataSheet(targetSs);
+  if (!logBefore || !logHadRows) {
+    created.push(LOG_SHEET_NAME);
+  }
+
+  return created;
 }
 
 var LOG_SHEET_NAME = 'LogData';
@@ -300,7 +416,7 @@ function appendLogDataEntries(ss, entries) {
   if (!Array.isArray(entries) || entries.length === 0) return;
   var timestamp = '';
   try {
-    var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    var targetSs = ss || getTargetSpreadsheet_();
     var logSheet = ensureLogDataSheet(targetSs);
     var tz = targetSs.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
     timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
@@ -386,7 +502,7 @@ function getWebNotifHeader_(actionName, count) {
 
 function buildWebChangeTelegramMessage_(ss, entries, timestamp) {
   if (!Array.isArray(entries) || entries.length === 0) return '';
-  var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var targetSs = ss || getTargetSpreadsheet_();
   var resolvedTime = cleanWebNotifText_(timestamp);
   if (!resolvedTime) {
     var tzFallback = (targetSs && targetSs.getSpreadsheetTimeZone()) || Session.getScriptTimeZone() || 'Asia/Jakarta';
@@ -551,7 +667,7 @@ function notifyTelegramOnWebChange_(ss, entries, timestamp) {
     if (!msgHtml) return;
 
     for (var c = 0; c < chatIds.length; c++) {
-      sendTelegramMessage_(botToken, chatIds[c], msgHtml);
+      sendTelegramMessage_(botToken, chatIds[c], msgHtml, null, false);
     }
   } catch (notifErr) {
     Logger.log('Gagal kirim notifikasi Telegram: ' + String((notifErr && notifErr.message) || notifErr));
@@ -575,7 +691,7 @@ function bumpDataRevision_() {
 }
 
 function computeDataRevision_(ss) {
-  var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var targetSs = ss || getTargetSpreadsheet_();
   var expSheet = findSheet(targetSs, 'input PENGELUARAN');
   var incSheet = findSheet(targetSs, 'input PEMASUKAN');
   var catSheet = findSheet(targetSs, 'KATEGORI');
@@ -1161,7 +1277,7 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
     var tzFallback = Session.getScriptTimeZone() || 'Asia/Jakarta';
     try {
-      var activeSs = SpreadsheetApp.getActiveSpreadsheet();
+      var activeSs = getTargetSpreadsheet_();
       if (activeSs && activeSs.getSpreadsheetTimeZone()) {
         tzFallback = activeSs.getSpreadsheetTimeZone();
       }
@@ -1250,6 +1366,183 @@ function handleParseTransactions(body) {
   return jsonOutput(parseTransactionsCore_(body.text, body.categoryRules, body.referenceDate));
 }
 
+function sanitizeHexColor_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+  var shortM = s.match(/^#([0-9a-fA-F]{3})$/);
+  if (shortM) {
+    var p = shortM[1].split('');
+    return ('#' + p[0] + p[0] + p[1] + p[1] + p[2] + p[2]).toUpperCase();
+  }
+  return '';
+}
+
+function handleCustomizeAppearance_(body) {
+  var apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    return jsonOutput({
+      ok: false,
+      error: 'GEMINI_API_KEY belum diatur di Apps Script (Project Settings > Script Properties).'
+    });
+  }
+
+  var prompt = String(body.prompt || '').trim().slice(0, 1000);
+  if (!prompt) {
+    return jsonOutput({ ok: false, error: 'Tulis permintaan perubahan tampilan terlebih dahulu.' });
+  }
+
+  var curr = body.currentSettings && typeof body.currentSettings === 'object' ? body.currentSettings : {};
+  var rawHist = Array.isArray(body.history) ? body.history : [];
+  var historyLines = [];
+  for (var h = Math.max(0, rawHist.length - 4); h < rawHist.length; h++) {
+    var hItem = rawHist[h] || {};
+    var roleLbl = hItem.role === 'model' ? 'AI' : 'Pengguna';
+    var txtLbl = String(hItem.text || '').trim().slice(0, 200);
+    if (txtLbl) historyLines.push(roleLbl + ': ' + txtLbl);
+  }
+
+  var systemInstruction = [
+    'Anda adalah desainer UI profesional untuk aplikasi web keuangan Indonesia "BukuKas Sheets".',
+    'Tugas Anda menerjemahkan permintaan pengguna menjadi perubahan tema tampilan pada JSON "patch" sekaligus membalas dengan ramah dalam bahasa Indonesia.',
+    'Skema JSON output wajib: { reply: string, resetToDefault: boolean, patch: object }.',
+    'Properti opsional dalam "patch" (isi HANYA yang relevan diubah sesuai permintaan, atau "" untuk menghapus custom hex ke preset):',
+    '- appName: string (judul aplikasi, maks 40 karakter)',
+    '- brandIcon: salah satu dari "wallet", "piggy", "store", "trending", "landmark", "sheet"',
+    '- accentKey: salah satu dari "navy", "emerald", "indigo", "amber", "slate"',
+    '- customAccentHex: warna aksen utama format "#RRGGBB" (atau "" untuk kembali ke preset)',
+    '- surfaceKey: salah satu dari "crisp", "warm", "mint"',
+    '- customPageBgHex: warna latar halaman "#RRGGBB" (atau "")',
+    '- customCardBgHex: warna latar kartu/tabel "#RRGGBB" (atau "")',
+    '- customBorderHex: warna garis tepi kartu "#RRGGBB" (atau "")',
+    '- customTextHex: warna teks utama "#RRGGBB" (atau "")',
+    '- cardRadius: salah satu dari "sharp", "rounded", "soft", "pill"',
+    '- fontStyle: salah satu dari "default", "modern", "mono", "serif"',
+    '- density: salah satu dari "comfortable", "compact"',
+    '- showKpiCards: boolean (tampilkan/sembunyikan 4 kotak ringkasan saldo)',
+    '- showCharts: boolean (tampilkan/sembunyikan grafik)',
+    'ATURAN KONTRAS WAJIB: Pastikan teks SELALU sangat terbaca! Jika memilih latar gelap (mode gelap / dark / malam), wajib set customPageBgHex gelap (mis. #0F172A), customCardBgHex agak terang sedikit (#1E293B), customBorderHex (#334155), dan customTextHex terang (#F8FAFC). Jika kembali ke mode terang/pastel/minimalis, set customTextHex ke "#0F172A" atau "" agar teks tidak pudar.',
+    'Jika pengguna meminta "reset", "kembali ke awal", atau "bawaan", set resetToDefault: true dan patch: {}.'
+  ].join('\n');
+
+  var userMsg = [
+    'Pengaturan aktif saat ini: ' + JSON.stringify({
+      appName: curr.appName || 'BukuKas Sheets',
+      brandIcon: curr.brandIcon || 'wallet',
+      accentKey: curr.accentKey || 'navy',
+      customAccentHex: curr.customAccentHex || '',
+      surfaceKey: curr.surfaceKey || 'crisp',
+      customPageBgHex: curr.customPageBgHex || '',
+      customCardBgHex: curr.customCardBgHex || '',
+      customBorderHex: curr.customBorderHex || '',
+      customTextHex: curr.customTextHex || '',
+      cardRadius: curr.cardRadius || 'rounded',
+      fontStyle: curr.fontStyle || 'default',
+      density: curr.density || 'comfortable',
+      showKpiCards: curr.showKpiCards !== false,
+      showCharts: curr.showCharts !== false
+    }),
+    historyLines.length > 0 ? 'Riwayat percakapan singkat:\n' + historyLines.join('\n') : '',
+    'Permintaan terbaru pengguna: ' + prompt
+  ].filter(Boolean).join('\n\n');
+
+  var responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      reply: { type: 'STRING' },
+      resetToDefault: { type: 'BOOLEAN' },
+      patch: {
+        type: 'OBJECT',
+        properties: {
+          appName: { type: 'STRING' },
+          brandIcon: { type: 'STRING' },
+          accentKey: { type: 'STRING' },
+          customAccentHex: { type: 'STRING' },
+          surfaceKey: { type: 'STRING' },
+          customPageBgHex: { type: 'STRING' },
+          customCardBgHex: { type: 'STRING' },
+          customBorderHex: { type: 'STRING' },
+          customTextHex: { type: 'STRING' },
+          cardRadius: { type: 'STRING' },
+          fontStyle: { type: 'STRING' },
+          density: { type: 'STRING' },
+          showKpiCards: { type: 'BOOLEAN' },
+          showCharts: { type: 'BOOLEAN' }
+        }
+      }
+    },
+    required: ['reply', 'resetToDefault', 'patch']
+  };
+
+  var geminiRes = callFastGeminiJson(
+    apiKey,
+    systemInstruction,
+    [{ role: 'user', parts: [{ text: userMsg }] }],
+    responseSchema,
+    700,
+    true
+  );
+
+  if (!geminiRes.ok) {
+    return jsonOutput({ ok: false, error: geminiRes.error });
+  }
+
+  var parsed = geminiRes.parsed || {};
+  var rawPatch = parsed.patch && typeof parsed.patch === 'object' ? parsed.patch : {};
+  var safePatch = {};
+
+  if (typeof rawPatch.appName === 'string' && rawPatch.appName.trim()) {
+    safePatch.appName = rawPatch.appName.trim().slice(0, 40);
+  }
+  if (['wallet', 'piggy', 'store', 'trending', 'landmark', 'sheet'].indexOf(rawPatch.brandIcon) !== -1) {
+    safePatch.brandIcon = rawPatch.brandIcon;
+  }
+  if (['navy', 'emerald', 'indigo', 'amber', 'slate'].indexOf(rawPatch.accentKey) !== -1) {
+    safePatch.accentKey = rawPatch.accentKey;
+  }
+  if (typeof rawPatch.customAccentHex === 'string') {
+    safePatch.customAccentHex = sanitizeHexColor_(rawPatch.customAccentHex);
+  }
+  if (['crisp', 'warm', 'mint'].indexOf(rawPatch.surfaceKey) !== -1) {
+    safePatch.surfaceKey = rawPatch.surfaceKey;
+  }
+  if (typeof rawPatch.customPageBgHex === 'string') {
+    safePatch.customPageBgHex = sanitizeHexColor_(rawPatch.customPageBgHex);
+  }
+  if (typeof rawPatch.customCardBgHex === 'string') {
+    safePatch.customCardBgHex = sanitizeHexColor_(rawPatch.customCardBgHex);
+  }
+  if (typeof rawPatch.customBorderHex === 'string') {
+    safePatch.customBorderHex = sanitizeHexColor_(rawPatch.customBorderHex);
+  }
+  if (typeof rawPatch.customTextHex === 'string') {
+    safePatch.customTextHex = sanitizeHexColor_(rawPatch.customTextHex);
+  }
+  if (['sharp', 'rounded', 'soft', 'pill'].indexOf(rawPatch.cardRadius) !== -1) {
+    safePatch.cardRadius = rawPatch.cardRadius;
+  }
+  if (['default', 'modern', 'mono', 'serif'].indexOf(rawPatch.fontStyle) !== -1) {
+    safePatch.fontStyle = rawPatch.fontStyle;
+  }
+  if (rawPatch.density === 'comfortable' || rawPatch.density === 'compact') {
+    safePatch.density = rawPatch.density;
+  }
+  if (typeof rawPatch.showKpiCards === 'boolean') {
+    safePatch.showKpiCards = rawPatch.showKpiCards;
+  }
+  if (typeof rawPatch.showCharts === 'boolean') {
+    safePatch.showCharts = rawPatch.showCharts;
+  }
+
+  return jsonOutput({
+    ok: true,
+    reply: String(parsed.reply || 'Tampilan berhasil disesuaikan sesuai permintaan Anda.').trim(),
+    resetToDefault: Boolean(parsed.resetToDefault),
+    patch: safePatch,
+    usedApi: geminiRes.usedApi || ''
+  });
+}
+
 function cleanSourceModelLabel_(val) {
   return String(val || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
 }
@@ -1267,6 +1560,10 @@ function formatChannelAiSource_(channelName, usedApi) {
 function appendTransactionsToSheet_(ss, sheetTitle, rows, isExpense, statusSource) {
   if (!Array.isArray(rows) || rows.length === 0) return 0;
   var sheet = findSheet(ss, sheetTitle);
+  if (!sheet) {
+    ensureRequiredSheetsAndColumns_(ss);
+    sheet = findSheet(ss, sheetTitle);
+  }
   if (!sheet) {
     throw new Error('Sheet tidak ditemukan: ' + sheetTitle);
   }
@@ -1371,12 +1668,13 @@ function callTelegramApi_(botToken, method, payload) {
   }
 }
 
-function sendTelegramMessage_(botToken, chatId, htmlText, replyMarkup) {
+function sendTelegramMessage_(botToken, chatId, htmlText, replyMarkup, disableNotification) {
   var payload = {
     chat_id: chatId,
     text: htmlText,
     parse_mode: 'HTML',
-    disable_web_page_preview: true
+    disable_web_page_preview: true,
+    disable_notification: disableNotification === true
   };
   if (replyMarkup) payload.reply_markup = replyMarkup;
   return callTelegramApi_(botToken, 'sendMessage', payload);
@@ -2192,11 +2490,12 @@ function handleTelegramCallbackQuery_(botToken, cq) {
   }
 
   clearTelegramChatState_(chatId);
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getTargetSpreadsheet_();
   if (!ss) {
     answerCqSafe_(botToken, cqId, 'Spreadsheet tidak terhubung.', true);
     return;
   }
+  ensureRequiredSheetsAndColumns_(ss);
 
   var parts = dataStr.split(':');
   var op = parts[0];
@@ -2882,15 +3181,16 @@ function handleTelegramUpdate_(update, e, isPolling) {
     return;
   }
 
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getTargetSpreadsheet_();
   if (!ss) {
     sendTelegramMessage_(
       botToken,
       chatId,
-      '⚠️ <b>Spreadsheet Tidak Terhubung</b>\n\nPastikan kode Apps Script dipasang langsung dari menu <b>Ekstensi &gt; Apps Script</b> di dalam Google Spreadsheet Anda.'
+      '⚠️ <b>Spreadsheet Tidak Terhubung</b>\n\nPastikan kode Apps Script dipasang di Google Spreadsheet Anda atau isi TARGET_SPREADSHEET_ID di Pengaturan.'
     );
     return;
   }
+  ensureRequiredSheetsAndColumns_(ss);
 
   var cmdMatch = rawText.match(/^\/([a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]*))?$/);
   var noteToParse = rawText;
@@ -3554,11 +3854,13 @@ function doPost(e) {
 
     if (body.action === 'getAuthStatus') {
       var authDisabledNow = isAuthDisabled_();
+      var settingsLockDisabledNow = isSettingsAuthDisabled_();
       var cfgPass = getConfiguredPassword();
       var cfgSettingsPass = getConfiguredSettingsPassword_();
       return jsonOutput({
         ok: true,
         loginEnabled: !authDisabledNow,
+        settingsLockEnabled: !settingsLockDisabledNow,
         passwordConfigured: Boolean(cfgPass && cfgPass !== 'GANTI_SANDI_ANDA'),
         settingsPasswordConfigured: Boolean(cfgSettingsPass)
       });
@@ -3604,11 +3906,14 @@ function doPost(e) {
     if (body.action === 'getDataRevision') {
       return jsonOutput({
         ok: true,
-        revision: computeDataRevision_(SpreadsheetApp.getActiveSpreadsheet())
+        revision: computeDataRevision_(getTargetSpreadsheet_())
       });
     }
 
     if (body.action === 'verifySettingsPassword') {
+      if (isSettingsAuthDisabled_()) {
+        return jsonOutput({ ok: true, mode: 'disabled' });
+      }
       var customSettingsPass = getConfiguredSettingsPassword_();
       var dashboardPass = getConfiguredPassword();
       var hasDashboardPass = Boolean(dashboardPass && dashboardPass !== 'GANTI_SANDI_ANDA');
@@ -3633,6 +3938,81 @@ function doPost(e) {
       });
     }
 
+    if (body.action === 'updateSettingsLockMode') {
+      var enableSettingsLock = body.enabled !== false;
+      var slProps = PropertiesService.getScriptProperties();
+      var wasSettingsDisabled = isSettingsAuthDisabled_();
+      var slCustomPass = getConfiguredSettingsPassword_();
+      var slDashPass = getConfiguredPassword();
+      var slHasDash = Boolean(slDashPass && slDashPass !== 'GANTI_SANDI_ANDA');
+      var slActiveExpected = slCustomPass || (slHasDash ? slDashPass : '');
+
+      if (!enableSettingsLock) {
+        if (!wasSettingsDisabled && slActiveExpected) {
+          var suppliedSlCurr = String(body.currentPassword || '');
+          if (!constantTimeEqual(suppliedSlCurr, slActiveExpected)) {
+            return jsonOutput({
+              ok: false,
+              error: 'Sandi pengaturan saat ini yang Anda masukkan tidak sesuai.'
+            });
+          }
+        }
+        slProps.setProperty('SETTINGS_AUTH_DISABLED', 'true');
+        invalidateScriptPropsCache();
+        if (!wasSettingsDisabled) {
+          appendLogDataEntries(getTargetSpreadsheet_(), [{
+            action: 'Pengaturan Kunci',
+            sheetTarget: 'Pengaturan Sistem',
+            rowTarget: 'Script Properties (SETTINGS_AUTH_DISABLED)',
+            previousData: 'Sandi Pengaturan: Aktif',
+            newData: 'Sandi Pengaturan: Nonaktif (akses langsung)',
+            summary: 'Menonaktifkan kunci sandi untuk membuka tab Pengaturan'
+          }]);
+        }
+        return jsonOutput({
+          ok: true,
+          settingsLockEnabled: false
+        });
+      }
+
+      var newLockPass = String(body.newPassword || '').trim();
+      if (!slActiveExpected) {
+        if (!newLockPass) {
+          return jsonOutput({
+            ok: false,
+            needsSettingsPasswordSetup: true,
+            error: 'Buat sandi pengaturan baru (minimal 4 karakter) sebelum mengaktifkan kunci sandi Pengaturan.'
+          });
+        }
+        if (newLockPass.length < 4 || newLockPass.length > 128) {
+          return jsonOutput({
+            ok: false,
+            needsSettingsPasswordSetup: true,
+            error: 'Sandi pengaturan baru harus terdiri dari 4 hingga 128 karakter.'
+          });
+        }
+        slProps.setProperty('SETTINGS_PASSWORD', newLockPass);
+      }
+
+      slProps.deleteProperty('SETTINGS_AUTH_DISABLED');
+      invalidateScriptPropsCache();
+      if (wasSettingsDisabled || newLockPass) {
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
+          action: 'Pengaturan Kunci',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (SETTINGS_AUTH_DISABLED)',
+          previousData: 'Sandi Pengaturan: Nonaktif',
+          newData: 'Sandi Pengaturan: Aktif' + (newLockPass ? ' · Sandi baru dibuat' : ''),
+          summary: 'Mengaktifkan kembali kunci sandi tab Pengaturan'
+        }]);
+      }
+      return jsonOutput({
+        ok: true,
+        settingsLockEnabled: true,
+        settingsPasswordConfigured: Boolean(getConfiguredSettingsPassword_())
+      });
+    }
+
     if (body.action === 'updateSettingsPassword') {
       var settingsProps = PropertiesService.getScriptProperties();
       var existingCustomSettingsPass = getConfiguredSettingsPassword_();
@@ -3641,7 +4021,7 @@ function doPost(e) {
       var activeExpectedPass = existingCustomSettingsPass || (hasDashPass ? existingDashPass : '');
       var settingsMode = body.mode === 'followDashboard' ? 'followDashboard' : 'custom';
 
-      if (activeExpectedPass) {
+      if (activeExpectedPass && !isSettingsAuthDisabled_()) {
         var suppliedCurr = String(body.currentPassword || '');
         if (!constantTimeEqual(suppliedCurr, activeExpectedPass)) {
           return jsonOutput({
@@ -3661,7 +4041,7 @@ function doPost(e) {
         settingsProps.deleteProperty('SETTINGS_PASSWORD');
         invalidateScriptPropsCache();
         if (existingCustomSettingsPass) {
-          appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+          appendLogDataEntries(getTargetSpreadsheet_(), [{
             action: 'Ubah Sandi Pengaturan',
             sheetTarget: 'Pengaturan Sistem',
             rowTarget: 'Script Properties (SETTINGS_PASSWORD)',
@@ -3685,7 +4065,7 @@ function doPost(e) {
       }
       settingsProps.setProperty('SETTINGS_PASSWORD', newSettingsPass);
       invalidateScriptPropsCache();
-      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+      appendLogDataEntries(getTargetSpreadsheet_(), [{
         action: 'Ubah Sandi Pengaturan',
         sheetTarget: 'Pengaturan Sistem',
         rowTarget: 'Script Properties (SETTINGS_PASSWORD)',
@@ -3717,7 +4097,7 @@ function doPost(e) {
         authProps.setProperty('AUTH_DISABLED', 'true');
         invalidateScriptPropsCache();
         if (!authDisabled) {
-          appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+          appendLogDataEntries(getTargetSpreadsheet_(), [{
             action: 'Pengaturan Login',
             sheetTarget: 'Pengaturan Sistem',
             rowTarget: 'Script Properties (AUTH_DISABLED)',
@@ -3765,7 +4145,7 @@ function doPost(e) {
       var enToken = signSessionToken(enExpiresAt);
 
       if (authDisabled || passChangedOnEnable) {
-        appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
           action: 'Pengaturan Login',
           sheetTarget: 'Pengaturan Sistem',
           rowTarget: 'Script Properties (AUTH_DISABLED)',
@@ -3807,7 +4187,7 @@ function doPost(e) {
       var chMinutes = getConfiguredSessionMinutes(body.sessionDurationMinutes);
       var nextExpiresAt = Date.now() + chMinutes * 60 * 1000;
       var nextToken = signSessionToken(nextExpiresAt);
-      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+      appendLogDataEntries(getTargetSpreadsheet_(), [{
         action: 'Ubah Sandi',
         sheetTarget: 'Pengaturan Sistem',
         rowTarget: 'Script Properties (ACCESS_PASSWORD)',
@@ -3836,7 +4216,7 @@ function doPost(e) {
       invalidateScriptPropsCache();
       var refreshedExpiresAt = Date.now() + nextMinutes * 60 * 1000;
       var refreshedToken = signSessionToken(refreshedExpiresAt);
-      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+      appendLogDataEntries(getTargetSpreadsheet_(), [{
         action: 'Ubah Durasi Sesi',
         sheetTarget: 'Pengaturan Sistem',
         rowTarget: 'Script Properties (SESSION_TTL_MINUTES)',
@@ -3854,13 +4234,98 @@ function doPost(e) {
       });
     }
 
+    if (body.action === 'setSpreadsheetConfig') {
+      var rawSsInput = String(body.spreadsheetId || '').trim();
+      var cfgProps = PropertiesService.getScriptProperties();
+      var targetConfigSs = null;
+
+      if (!rawSsInput) {
+        cfgProps.deleteProperty('TARGET_SPREADSHEET_ID');
+        invalidateScriptPropsCache();
+        targetConfigSs = SpreadsheetApp.getActiveSpreadsheet();
+        if (!targetConfigSs) {
+          return jsonOutput({
+            ok: false,
+            error: 'Spreadsheet bawaan tidak ditemukan. Masukkan ID atau link Google Spreadsheet baru.'
+          });
+        }
+      } else {
+        var cleanTargetId = extractSpreadsheetId_(rawSsInput);
+        if (!cleanTargetId) {
+          return jsonOutput({
+            ok: false,
+            error: 'Format ID atau URL Google Spreadsheet tidak valid.'
+          });
+        }
+        try {
+          targetConfigSs = SpreadsheetApp.openById(cleanTargetId);
+        } catch (openCfgErr) {
+          return jsonOutput({
+            ok: false,
+            error: 'Tidak dapat membuka Spreadsheet tersebut. Pastikan ID benar dan akun Google pemilik Apps Script memiliki izin edit.'
+          });
+        }
+        cfgProps.setProperty('TARGET_SPREADSHEET_ID', cleanTargetId);
+        invalidateScriptPropsCache();
+      }
+
+      var createdOnBind = ensureRequiredSheetsAndColumns_(targetConfigSs);
+      bumpDataRevision_();
+      appendLogDataEntries(targetConfigSs, [{
+        action: 'Hubungkan Spreadsheet',
+        sheetTarget: 'Pengaturan Sistem',
+        rowTarget: targetConfigSs.getName() || 'Spreadsheet Baru',
+        previousData: 'Konfigurasi spreadsheet sebelumnya',
+        newData: 'Terhubung ke "' + (targetConfigSs.getName() || 'Spreadsheet') + '"' + (createdOnBind.length > 0 ? ' (Sheet dibuat: ' + createdOnBind.join(', ') + ')' : ''),
+        summary: 'Mengatur koneksi spreadsheet tujuan dan memeriksa struktur sheet otomatis'
+      }]);
+      return jsonOutput({
+        ok: true,
+        spreadsheetTitle: targetConfigSs.getName(),
+        hasCustomSpreadsheetTarget: Boolean(rawSsInput),
+        createdSheets: createdOnBind
+      });
+    }
+
+    if (body.action === 'initializeSheets') {
+      var ssInit = getTargetSpreadsheet_();
+      if (!ssInit) {
+        return jsonOutput({ ok: false, error: 'Spreadsheet tujuan tidak ditemukan.' });
+      }
+      var createdInit = ensureRequiredSheetsAndColumns_(ssInit);
+      if (createdInit.length > 0) {
+        bumpDataRevision_();
+        appendLogDataEntries(ssInit, [{
+          action: 'Inisialisasi Sheet',
+          sheetTarget: createdInit.join(', '),
+          rowTarget: 'Struktur Otomatis',
+          previousData: '(belum lengkap)',
+          newData: 'Sheet dibuat otomatis: ' + createdInit.join(', '),
+          summary: 'Membuat sheet & kolom wajib yang belum ada secara otomatis'
+        }]);
+      }
+      return jsonOutput({
+        ok: true,
+        spreadsheetTitle: ssInit.getName(),
+        createdSheets: createdInit
+      });
+    }
+
     if (body.action === 'readAll') {
-      var ssRead = SpreadsheetApp.getActiveSpreadsheet();
+      var ssRead = getTargetSpreadsheet_();
+      if (!ssRead) {
+        return jsonOutput({
+          ok: false,
+          error: 'Spreadsheet tujuan tidak ditemukan. Hubungkan ID Spreadsheet di Pengaturan -> Sheet & Log.'
+        });
+      }
+      ensureRequiredSheetsAndColumns_(ssRead);
       return jsonOutput({
         ok: true,
         revision: computeDataRevision_(ssRead),
         spreadsheetTitle: ssRead.getName(),
-        spreadsheetId: ssRead.getId(),
+        spreadsheetId: '',
+        hasCustomSpreadsheetTarget: Boolean(getScriptPropsMap()['TARGET_SPREADSHEET_ID']),
         categoryRows: readSheetDisplayRows(ssRead, 'KATEGORI', 2),
         expenseRows: readSheetDisplayRows(ssRead, 'input PENGELUARAN', 4),
         incomeRows: readSheetDisplayRows(ssRead, 'input PEMASUKAN', 3),
@@ -3870,8 +4335,12 @@ function doPost(e) {
     }
 
     if (body.action === 'addCategory') {
-      var ssCatAdd = SpreadsheetApp.getActiveSpreadsheet();
+      var ssCatAdd = getTargetSpreadsheet_();
       var catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
+      if (!catSheetAdd) {
+        ensureRequiredSheetsAndColumns_(ssCatAdd);
+        catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
+      }
       if (!catSheetAdd) {
         return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
       }
@@ -3925,7 +4394,7 @@ function doPost(e) {
       var nextIconVal = String(body.iconKey || '').trim().slice(0, 60);
       var iconRes = setCategoryIconInProps(iconCatName, nextIconVal, '', true);
       if (iconRes.prevIcon !== iconRes.nextIcon) {
-        appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
           action: 'Edit Kategori',
           sheetTarget: 'KATEGORI (Icon)',
           rowTarget: iconCatName,
@@ -3938,8 +4407,12 @@ function doPost(e) {
     }
 
     if (body.action === 'updateCategory') {
-      var ssCatUpd = SpreadsheetApp.getActiveSpreadsheet();
+      var ssCatUpd = getTargetSpreadsheet_();
       var catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
+      if (!catSheetUpd) {
+        ensureRequiredSheetsAndColumns_(ssCatUpd);
+        catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
+      }
       if (!catSheetUpd) {
         return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
       }
@@ -4050,12 +4523,20 @@ function doPost(e) {
       return handleParseTransactions(body);
     }
 
-    if (body.action === 'restoreFromLog') {
-      return handleRestoreFromLog_(SpreadsheetApp.getActiveSpreadsheet(), body);
+    if (body.action === 'customizeAppearance') {
+      return handleCustomizeAppearance_(body);
     }
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (body.action === 'restoreFromLog') {
+      return handleRestoreFromLog_(getTargetSpreadsheet_(), body);
+    }
+
+    var ss = getTargetSpreadsheet_();
     var sheet = findSheet(ss, body.sheetTitle);
+    if (!sheet) {
+      ensureRequiredSheetsAndColumns_(ss);
+      sheet = findSheet(ss, body.sheetTitle);
+    }
     if (!sheet) {
       return jsonOutput({ ok: false, error: 'Sheet tidak ditemukan: ' + body.sheetTitle });
     }

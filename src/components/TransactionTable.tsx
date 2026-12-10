@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowDownLeft,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { TransactionRecord } from '../types/finance';
 import { formatDisplayDate, formatIDR } from '../lib/formatters';
+import { EASE_OUT_EXPO } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
 
 interface TransactionTableProps {
@@ -31,6 +33,7 @@ interface TransactionTableProps {
   onAddNew: () => void;
   onResetFilters: () => void;
   hasActiveFilters: boolean;
+  cardBgClass?: string;
 }
 
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
@@ -51,6 +54,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
   onAddNew,
   onResetFilters,
   hasActiveFilters,
+  cardBgClass = 'bg-white border-slate-200',
 }) => {
   const [pageSize, setPageSize] = useState<number>(25);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -78,7 +82,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
 
   if (isLoading && transactions.length === 0) {
     return (
-      <section className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-6 space-y-3">
+      <section className={`${cardBgClass} border rounded-2xl p-4 sm:p-6 space-y-3`}>
         <div className="h-5 w-48 bg-slate-200 rounded animate-pulse" />
         <div className="space-y-2.5">
           {[1, 2, 3, 4, 5].map((idx) => (
@@ -94,7 +98,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
 
   if (transactions.length === 0) {
     return (
-      <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-10 text-center space-y-4">
+      <div className={`${cardBgClass} border rounded-2xl p-6 sm:p-10 text-center space-y-4`}>
         <div className="space-y-1.5">
           <h3 className="text-base font-semibold text-slate-900">
             {hasActiveFilters
@@ -121,7 +125,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
           <button
             type="button"
             onClick={onAddNew}
-            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] text-sm font-medium text-white bg-[#1E3A8A] rounded-xl hover:bg-blue-900 transition-colors whitespace-nowrap"
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[44px] text-sm font-medium text-white bg-[#1E3A8A] bk-accent-btn rounded-xl hover:bg-blue-900 transition-colors whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
             <span>Catat Transaksi</span>
@@ -189,7 +193,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
     }
     return (
       <ArrowDownUp
-        className={`w-3.5 h-3.5 text-[#1E3A8A] ${
+        className={`w-3.5 h-3.5 text-[#1E3A8A] bk-accent-text ${
           sortDir === 'asc' ? 'rotate-180' : ''
         } transition-transform`}
       />
@@ -217,7 +221,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
   };
 
   return (
-    <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
+    <section className={`${cardBgClass} border rounded-2xl overflow-hidden`}>
       {/* Section Header */}
       <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div className="min-w-0">
@@ -234,14 +238,14 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
           </p>
         </div>
 
-        {/* Mobile Sort Pills-Free Buttons */}
+        {/* Mobile Sort Buttons */}
         <div className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-0.5">
           <button
             type="button"
             onClick={() => onToggleSort('date')}
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-medium whitespace-nowrap ${
               sortField === 'date'
-                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
+                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A] bk-accent-soft'
                 : 'border-slate-200 bg-white text-slate-600'
             }`}
           >
@@ -253,7 +257,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
             onClick={() => onToggleSort('category')}
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-medium whitespace-nowrap ${
               sortField === 'category'
-                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
+                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A] bk-accent-soft'
                 : 'border-slate-200 bg-white text-slate-600'
             }`}
           >
@@ -265,7 +269,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
             onClick={() => onToggleSort('amount')}
             className={`inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] rounded-lg border text-xs font-medium whitespace-nowrap ${
               sortField === 'amount'
-                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A]'
+                ? 'border-[#1E3A8A] bg-blue-50 text-[#1E3A8A] bk-accent-soft'
                 : 'border-slate-200 bg-white text-slate-600'
             }`}
           >
@@ -275,115 +279,138 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
         </div>
       </div>
 
-      {/* Mobile Card List */}
-      <div className="md:hidden divide-y divide-slate-100">
+      {/* Mobile Compact 3-Row Card List (matching Ringkasan per Hari typography) */}
+      <motion.div
+        key={`mob-page-${safePage}-${filterResetKey}`}
+        initial={{ opacity: 0, y: 4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+        className="md:hidden divide-y divide-slate-100"
+      >
         {paginatedRows.map((row) => {
           const isExpense = row.type === 'pengeluaran';
           const isSyncing = row.syncState === 'syncing';
           const isFailed = row.syncState === 'failed';
 
           return (
-            <div key={row.id} className="p-4 space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5 min-w-0">
+            <div key={row.id} className="px-4 py-2.5 space-y-1">
+              {/* Baris 1: Ikon + Keterangan + Nominal */}
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
                   {isExpense ? (
-                    <CategoryIconBadge category={row.category || 'Lainnya'} size="md" />
+                    <CategoryIconBadge category={row.category || 'Lainnya'} size="sm" />
                   ) : (
                     <span
                       aria-hidden="true"
-                      className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200/80 inline-flex items-center justify-center shrink-0"
+                      className="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200/80 inline-flex items-center justify-center shrink-0"
                     >
-                      <ArrowDownLeft className="w-4 h-4 text-emerald-700" />
+                      <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-700" />
                     </span>
                   )}
-
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-sm font-semibold text-slate-900 break-words">
-                        {row.description || (isExpense ? row.category || 'Pengeluaran' : 'Pemasukan')}
-                      </span>
-                      {renderSyncBadge(row)}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 mt-0.5">
-                      <span className="font-mono tabular-nums">
-                        {formatDisplayDate(row.date, row.rawDate)}
-                      </span>
-                      <span>·</span>
-                      <span className={isExpense ? 'text-slate-700 font-medium' : 'text-emerald-700 font-medium'}>
-                        {isExpense ? row.category || 'Lainnya' : 'Pemasukan'}
-                      </span>
-                    </div>
-                  </div>
+                  <span className="text-xs font-semibold text-slate-900 truncate">
+                    {row.description || (isExpense ? row.category || 'Pengeluaran' : 'Pemasukan')}
+                  </span>
                 </div>
 
-                <div
-                  className={`text-sm font-mono tabular-nums font-semibold whitespace-nowrap shrink-0 ${
+                <span
+                  className={`text-xs font-mono tabular-nums font-semibold whitespace-nowrap shrink-0 ${
                     isExpense ? 'text-red-700' : 'text-emerald-700'
                   }`}
                 >
                   {isExpense ? '-' : '+'}
                   {formatIDR(row.amount)}
-                </div>
+                </span>
               </div>
 
-              {isFailed && row.syncError && (
-                <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
-                  {row.syncError}
+              {/* Baris 2: Tanggal · Kategori (+ status sinkronisasi jika ada) */}
+              <div className="flex items-center justify-between gap-2 pl-8 min-w-0">
+                <div className="flex items-center gap-x-1.5 text-[11px] text-slate-500 min-w-0 truncate">
+                  <span className="font-mono tabular-nums shrink-0">
+                    {formatDisplayDate(row.date, row.rawDate)}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className={`truncate ${
+                      isExpense ? 'text-slate-700 font-medium' : 'text-emerald-700 font-medium'
+                    }`}
+                  >
+                    {isExpense ? row.category || 'Lainnya' : 'Pemasukan'}
+                  </span>
                 </div>
-              )}
+                {renderSyncBadge(row)}
+              </div>
 
-              <div className="flex items-center justify-end gap-1.5 pt-1">
-                {isFailed ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => onRetrySync(row)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-semibold text-[#1E3A8A] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" />
-                      <span>Coba Lagi</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDismissFailedSync(row)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-600 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Singkirkan</span>
-                    </button>
-                  </>
+              {/* Baris 3: Pesan gagal (jika ada) + Tombol Aksi Ikon Saja */}
+              <div className="flex items-center justify-between gap-2 pl-8 min-w-0">
+                {isFailed && row.syncError ? (
+                  <span className="text-[11px] text-red-700 truncate min-w-0 flex-1">
+                    {row.syncError}
+                  </span>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => onEdit(row)}
-                      disabled={isSyncing}
-                      aria-label="Edit transaksi"
-                      className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-45"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      <span>Edit</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDelete(row)}
-                      disabled={isSyncing}
-                      aria-label="Hapus transaksi"
-                      className="inline-flex items-center gap-1 px-3 py-1.5 min-h-[36px] text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-45"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Hapus</span>
-                    </button>
-                  </>
+                  <span />
                 )}
+
+                <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                  {isFailed ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onRetrySync(row)}
+                        title="Coba kirim ulang"
+                        aria-label="Coba kirim ulang"
+                        className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-[#1E3A8A] bk-accent-text bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg transition-colors"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDismissFailedSync(row)}
+                        title="Singkirkan baris gagal"
+                        aria-label="Singkirkan baris gagal"
+                        className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-slate-600 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onEdit(row)}
+                        disabled={isSyncing}
+                        title="Edit transaksi"
+                        aria-label="Edit transaksi"
+                        className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-slate-600 bg-white border border-slate-200 hover:text-[#1E3A8A] hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-45"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDelete(row)}
+                        disabled={isSyncing}
+                        title="Hapus transaksi"
+                        aria-label="Hapus transaksi"
+                        className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-45"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
           );
         })}
-      </div>
+      </motion.div>
 
       {/* Desktop Table */}
-      <div className="hidden md:block overflow-x-auto">
+      <motion.div
+        key={`desk-page-${safePage}-${filterResetKey}`}
+        initial={{ opacity: 0, y: 4 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+        className="hidden md:block overflow-x-auto"
+      >
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-600">
@@ -530,7 +557,7 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
             })}
           </tbody>
         </table>
-      </div>
+      </motion.div>
 
       {/* Pagination Footer */}
       <div className="px-4 sm:px-6 py-3 border-t border-slate-200 bg-slate-50/70">

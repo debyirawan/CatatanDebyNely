@@ -96,7 +96,7 @@ export const BrandAvatar: React.FC<{
 
   return (
     <div
-      className={`${sizeClass} rounded-xl ${accentBgClass} shrink-0 flex items-center justify-center`}
+      className={`${sizeClass} rounded-xl ${accentBgClass} bk-accent-bg shrink-0 flex items-center justify-center`}
     >
       {iconMap[brandIcon] || iconMap.wallet}
     </div>

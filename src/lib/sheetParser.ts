@@ -9,8 +9,7 @@ import {
   TransactionType,
 } from '../types/finance';
 
-export const TARGET_SPREADSHEET_ID =
-  '1_kJWGhyqwgSBNZAV5IRNMc93KTzMKdv5RAxmLp0eu84';
+export const TARGET_SPREADSHEET_ID = '';
 
 export const EXPENSE_SHEET_TITLE = 'input PENGELUARAN';
 export const INCOME_SHEET_TITLE = 'input PEMASUKAN';

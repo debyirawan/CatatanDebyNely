@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  FileSpreadsheet,
+  LayoutDashboard,
+  Link2,
   LogOut,
   Percent,
   Plus,
@@ -9,6 +13,7 @@ import {
   Search,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Wallet,
   X,
 } from 'lucide-react';
@@ -46,7 +51,6 @@ import {
 } from './lib/optimisticSync';
 import {
   cleanAppsScriptUrl,
-  DEFAULT_APPS_SCRIPT_URL,
   isValidAppsScriptUrl,
 } from './lib/appsScriptTemplate';
 import { warmAiBackend } from './lib/aiParser';
@@ -60,15 +64,18 @@ import {
 import {
   ACCENT_THEMES,
   AppearanceSettings,
+  buildThemeRootStyle,
   formatSessionDurationLabel,
+  getThemeRootDataAttrs,
   loadSavedAppearance,
   saveAppearanceSettings,
   SURFACE_THEMES,
 } from './lib/appearance';
 import { formatIDR, getMonthBounds, getTodayISO } from './lib/formatters';
 import {
-  LayoutDashboard,
-} from 'lucide-react';
+  EASE_OUT_EXPO,
+  TRANSITION_VIEW,
+} from './lib/motionPresets';
 import { DashboardCharts } from './components/DashboardCharts';
 import { TransactionTable } from './components/TransactionTable';
 import { SettingsView } from './components/SettingsView';
@@ -86,9 +93,10 @@ import {
   CategoryIconKey,
   setCategoryIconOverride,
 } from './components/CategoryIcon';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 
 type NavView = 'dashboard' | 'pengeluaran' | 'pemasukan' | 'struktur';
-type AuthStatus = 'checking' | 'locked' | 'authenticated';
+type AuthStatus = 'checking' | 'needs_setup' | 'locked' | 'authenticated';
 
 const APPS_SCRIPT_STORAGE_KEY = 'bukukas_apps_script_url';
 
@@ -128,14 +136,15 @@ export default function App() {
       if (saved && isValidAppsScriptUrl(saved)) {
         return saved;
       }
-      return DEFAULT_APPS_SCRIPT_URL;
+      return '';
     } catch {
-      return DEFAULT_APPS_SCRIPT_URL;
+      return '';
     }
   });
 
   const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
   const [loginEnabled, setLoginEnabled] = useState(true);
+  const [settingsLockEnabled, setSettingsLockEnabled] = useState(true);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
@@ -554,23 +563,28 @@ export default function App() {
   }, [loginEnabled, authStatus, sessionExpiresAt, lockAppSession]);
 
   useEffect(() => {
-    try {
-      const saved = cleanAppsScriptUrl(
-        localStorage.getItem(APPS_SCRIPT_STORAGE_KEY) || '',
-      );
-      if (!saved || !isValidAppsScriptUrl(saved)) {
-        localStorage.setItem(APPS_SCRIPT_STORAGE_KEY, DEFAULT_APPS_SCRIPT_URL);
-      }
-    } catch {
-      // ignore storage errors
+    let cancelled = false;
+
+    if (!isValidAppsScriptUrl(appsScriptUrl)) {
+      setLoginEnabled(true);
+      setAuthStatus('needs_setup');
+      setIsLoadingInitial(false);
+      return () => {
+        cancelled = true;
+        syncGenRef.current += 1;
+      };
     }
 
-    let cancelled = false;
     (async () => {
       try {
         const status = await checkSessionStatus(appsScriptUrl);
         if (cancelled) return;
         setLoginEnabled(status.loginEnabled);
+        const lockActive = status.settingsLockEnabled !== false;
+        setSettingsLockEnabled(lockActive);
+        if (!lockActive) {
+          setIsSettingsUnlocked(true);
+        }
         if (status.authenticated) {
           setAuthStatus('authenticated');
           setSessionExpiresAt(
@@ -1292,6 +1306,25 @@ export default function App() {
     setWriteSetupError(null);
 
     if (authStatus !== 'authenticated') {
+      try {
+        const status = await checkSessionStatus(newUrl);
+        setLoginEnabled(status.loginEnabled);
+        const lockActive = status.settingsLockEnabled !== false;
+        setSettingsLockEnabled(lockActive);
+        if (!lockActive) {
+          setIsSettingsUnlocked(true);
+        }
+        if (status.authenticated) {
+          setAuthStatus('authenticated');
+          setSessionExpiresAt(null);
+          showToast('Koneksi Google Sheets berhasil dihubungkan.');
+          await fetchSheetData(true, newUrl);
+          return;
+        }
+        setAuthStatus('locked');
+      } catch {
+        setAuthStatus('locked');
+      }
       showToast('URL Apps Script disimpan. Silakan masukkan sandi Anda.');
       return;
     }
@@ -1498,9 +1531,13 @@ export default function App() {
     if (
       activeView === 'struktur' &&
       nextView !== 'struktur' &&
+      settingsLockEnabled &&
       appearance.lockSettingsOnLeave
     ) {
       setIsSettingsUnlocked(false);
+    }
+    if (nextView === 'struktur' && !settingsLockEnabled) {
+      setIsSettingsUnlocked(true);
     }
     setActiveView(nextView);
   };
@@ -1534,195 +1571,343 @@ export default function App() {
   const accent = ACCENT_THEMES[appearance.accentKey];
   const surface = SURFACE_THEMES[appearance.surfaceKey];
   const isCompact = appearance.density === 'compact';
+  const activeCardClass = surface.cardBgClass;
+  const themeRootStyle = useMemo(
+    () => buildThemeRootStyle(appearance),
+    [appearance],
+  );
+  const themeRootDataAttrs = useMemo(
+    () => getThemeRootDataAttrs(appearance),
+    [appearance],
+  );
+
+  const toastBanner = (
+    <AnimatePresence>
+      {toast && (
+        <motion.div
+          key={toast.id}
+          initial={{ opacity: 0, y: 14, scale: 0.98 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          exit={{ opacity: 0, y: 10, scale: 0.98 }}
+          transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+          role="status"
+          className={`fixed bottom-18 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 px-4 py-3 rounded-2xl border shadow-xl text-sm font-medium flex items-center justify-between gap-3 ${
+            toast.tone === 'error'
+              ? 'bg-red-50 border-red-200 text-red-900'
+              : 'bg-slate-900 border-slate-800 text-white'
+          }`}
+        >
+          <span className="break-words">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Tutup notifikasi"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center opacity-80 hover:opacity-100 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
+  );
 
   if (authStatus === 'checking') {
     return (
-      <div className={`min-h-screen ${surface.pageBgClass} flex items-center justify-center px-4`}>
-        <div className={`${surface.cardBgClass} border rounded-2xl px-6 py-5 flex items-center gap-3 text-sm text-slate-600 shadow-xs`}>
-          <BrandAvatar
-            brandIcon={appearance.brandIcon}
-            accentBgClass={accent.swatchClass}
-            sizeClass="w-8 h-8"
-          />
-          <span>Memeriksa sesi masuk...</span>
+      <MotionConfig reducedMotion="user">
+        <div
+          style={themeRootStyle}
+          {...themeRootDataAttrs}
+          className={`bk-theme-root min-h-screen ${surface.pageBgClass} flex items-center justify-center px-4`}
+        >
+          <OfflineIndicator />
+          <div
+            className={`${activeCardClass} border rounded-2xl px-6 py-5 flex items-center gap-3 text-sm text-slate-600 shadow-xs`}
+          >
+            <BrandAvatar
+              brandIcon={appearance.brandIcon}
+              accentBgClass={accent.swatchClass}
+              sizeClass="w-8 h-8"
+            />
+            <span>Memeriksa sesi masuk...</span>
+          </div>
         </div>
-      </div>
+      </MotionConfig>
     );
   }
 
-  const toastBanner = toast ? (
-    <div
-      role="status"
-      className={`fixed bottom-18 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 px-4 py-3 rounded-2xl border shadow-lg text-sm font-medium flex items-center justify-between gap-3 ${
-        toast.tone === 'error'
-          ? 'bg-red-50 border-red-200 text-red-900'
-          : 'bg-slate-900 border-slate-800 text-white'
-      }`}
-    >
-      <span className="break-words">{toast.message}</span>
-      <button
-        type="button"
-        onClick={() => setToast(null)}
-        aria-label="Tutup notifikasi"
-        className="min-h-[36px] min-w-[36px] flex items-center justify-center opacity-80 hover:opacity-100 shrink-0"
-      >
-        <X className="w-4 h-4" />
-      </button>
-    </div>
-  ) : null;
+  if (authStatus === 'needs_setup') {
+    return (
+      <MotionConfig reducedMotion="user">
+        <div
+          style={themeRootStyle}
+          {...themeRootDataAttrs}
+          className={`bk-theme-root min-h-screen ${surface.pageBgClass} flex items-center justify-center px-4 py-8`}
+        >
+          <OfflineIndicator />
+          <div
+            className={`w-full max-w-lg ${activeCardClass} border rounded-3xl p-6 sm:p-8 shadow-sm space-y-5`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <BrandAvatar
+                  brandIcon={appearance.brandIcon}
+                  accentBgClass={accent.swatchClass}
+                  sizeClass="w-11 h-11"
+                />
+                <div className="min-w-0">
+                  <h1 className="font-display text-lg sm:text-xl font-bold text-slate-900 tracking-tight truncate">
+                    {appearance.appName}
+                  </h1>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Siap dihubungkan ke Google Spreadsheet Anda
+                  </p>
+                </div>
+              </div>
+              <PWAInstallButton />
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4 space-y-2.5 text-xs text-slate-700 leading-relaxed">
+              <div className="flex items-center gap-2 font-semibold text-slate-900">
+                <FileSpreadsheet className={`w-4 h-4 ${accent.textClass} shrink-0`} />
+                <span>Mulai Cepat untuk Spreadsheet Baru</span>
+              </div>
+              <p>
+                Aplikasi ini tidak menyimpan ID Spreadsheet atau tautan pribadi
+                di repositori. Untuk menghubungkan pembukuan Anda sendiri:
+              </p>
+              <ol className="list-decimal list-inside space-y-1 text-slate-600">
+                <li>
+                  Buat Google Spreadsheet baru (atau gunakan yang sudah ada).
+                </li>
+                <li>
+                  Pasang kode Apps Script bawaan dan deploy sebagai Web App.
+                </li>
+                <li>
+                  Tempel URL <span className="font-mono">/exec</span> di bawah —
+                  sheet <span className="font-mono">KATEGORI</span>,{' '}
+                  <span className="font-mono">input PENGELUARAN</span>,{' '}
+                  <span className="font-mono">input PEMASUKAN</span>, dan{' '}
+                  <span className="font-mono">LogData</span> otomatis dibuat
+                  oleh sistem.
+                </li>
+              </ol>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWriteSetupError(null);
+                setWriteSetupOpen(true);
+              }}
+              className={`w-full inline-flex items-center justify-center gap-2 px-4 py-3 min-h-[48px] text-sm font-semibold rounded-xl transition-colors ${accent.primaryBtnClass}`}
+            >
+              <Link2 className="w-4 h-4 shrink-0" />
+              <span>Hubungkan Google Apps Script</span>
+            </button>
+
+            <p className="text-[11px] text-slate-500 flex items-center justify-center gap-1.5 text-center">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Termasuk Input Teks Gemini AI, Asisten Tampilan AI, &amp; Bot
+                Telegram
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <WriteSetupModal
+          isOpen={writeSetupOpen}
+          currentUrl={appsScriptUrl}
+          errorMessage={writeSetupError}
+          onClose={() => {
+            setWriteSetupOpen(false);
+            setDeferredDrafts(null);
+          }}
+          onSaveAppsScriptUrl={(url) => void handleSaveAppsScriptUrl(url)}
+        />
+        {toastBanner}
+      </MotionConfig>
+    );
+  }
 
   if (authStatus === 'locked') {
     return (
-      <>
+      <MotionConfig reducedMotion="user">
+        <OfflineIndicator />
         <LoginGate
           appsScriptUrl={appsScriptUrl}
           appearance={appearance}
           onLogin={handleLogin}
+          onOpenWriteSetup={() => {
+            setWriteSetupError(null);
+            setWriteSetupOpen(true);
+          }}
           externalNotice={authNotice}
         />
+        <WriteSetupModal
+          isOpen={writeSetupOpen}
+          currentUrl={appsScriptUrl}
+          errorMessage={writeSetupError}
+          onClose={() => {
+            setWriteSetupOpen(false);
+            setDeferredDrafts(null);
+          }}
+          onSaveAppsScriptUrl={(url) => void handleSaveAppsScriptUrl(url)}
+        />
         {toastBanner}
-      </>
+      </MotionConfig>
     );
   }
 
   return (
-    <div className={`min-h-screen ${surface.pageBgClass} text-[#0F172A] flex overflow-x-hidden w-full`}>
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex w-60 shrink-0 flex-col bg-white border-r border-slate-200 sticky top-0 h-screen">
-        <div className="px-5 py-5 border-b border-slate-200 flex items-center gap-2.5">
-          <BrandAvatar
-            brandIcon={appearance.brandIcon}
-            accentBgClass={accent.swatchClass}
-            sizeClass="w-8 h-8"
-          />
-          <span className="font-display text-base font-bold tracking-tight text-slate-900 truncate">
-            {appearance.appName}
-          </span>
-        </div>
-
-        <nav className="flex-1 px-3 py-4 space-y-1">
-          {navItems.map((item) => {
-            const isActive = activeView === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectView(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-slate-100 text-slate-900 font-semibold'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-                }`}
-              >
-                <span className={isActive ? accent.textClass : 'text-slate-400'}>
-                  {item.icon}
-                </span>
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="p-4 border-t border-slate-200 space-y-2.5">
-          <div className="text-xs text-slate-500">
-            <div className="font-semibold text-slate-800">
-              {sessionExpiryLabel}
-            </div>
-            <div className="truncate mt-0.5">{writeStatusLabel}</div>
+    <MotionConfig reducedMotion="user">
+      <OfflineIndicator />
+      <div
+        style={themeRootStyle}
+        {...themeRootDataAttrs}
+        className={`bk-theme-root relative min-h-screen ${surface.pageBgClass} text-[#0F172A] flex overflow-x-hidden w-full`}
+      >
+        {/* Tampilan 1: Desktop Left Sidebar */}
+        <aside className="hidden lg:flex w-60 shrink-0 flex-col bg-white border-r border-slate-200 sticky top-0 h-screen">
+          <div className="px-5 py-5 border-b border-slate-200 flex items-center gap-2.5">
+            <BrandAvatar
+              brandIcon={appearance.brandIcon}
+              accentBgClass={accent.swatchClass}
+              sizeClass="w-8 h-8"
+            />
+            <span className="font-display text-base font-bold tracking-tight text-slate-900 truncate">
+              {appearance.appName}
+            </span>
           </div>
 
-          {loginEnabled && (
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Kunci / Keluar</span>
-            </button>
-          )}
-        </div>
-      </aside>
+          <nav className="flex-1 px-3 py-4 space-y-1">
+            {navItems.map((item) => {
+              const isActive = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectView(item.id)}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+                    isActive
+                      ? 'bg-slate-100 text-slate-900 font-semibold'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <span className={isActive ? accent.textClass : 'text-slate-400'}>
+                    {item.icon}
+                  </span>
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
-        {/* Compact Mobile Top Bar + Desktop Top Bar */}
-        <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-13 lg:h-16 flex items-center justify-between gap-3 sticky top-0 z-30">
-          <div className="min-w-0 flex items-center gap-2.5">
-            <div className="lg:hidden">
-              <BrandAvatar
-                brandIcon={appearance.brandIcon}
-                accentBgClass={accent.swatchClass}
-                sizeClass="w-8 h-8"
-              />
+          <div className="p-4 border-t border-slate-200 space-y-2.5">
+            <div className="text-xs text-slate-500">
+              <div className="font-semibold text-slate-800">
+                {sessionExpiryLabel}
+              </div>
+              <div className="truncate mt-0.5">{writeStatusLabel}</div>
             </div>
-            <div className="min-w-0">
-              <h1 className="text-base lg:text-lg font-bold text-slate-900 truncate">
-                {activeView === 'dashboard'
-                  ? appearance.appName
-                  : pageTitleMap[activeView]}
-              </h1>
-              {bootstrap && (
-                <p className="text-xs text-slate-500 truncate hidden lg:block">
-                  {bootstrap.spreadsheetTitle} · {totalRowsInSheet} transaksi tercatat
-                </p>
-              )}
-            </div>
-          </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                void fetchSheetData(true, undefined, {
-                  silent: Boolean(bootstrap),
-                })
-              }
-              disabled={isLoadingInitial || isRefreshingBackground}
-              aria-label="Muat ulang data spreadsheet"
-              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${
-                  isLoadingInitial || isRefreshingBackground ? 'animate-spin' : ''
-                }`}
-              />
-              <span className="hidden sm:inline">Muat Ulang</span>
-            </button>
+            <PWAInstallButton className="w-full" />
 
             {loginEnabled && (
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                aria-label="Kunci dan keluar sesi"
-                className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors"
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Kunci / Keluar</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onMouseEnter={() => warmAiBackend(appsScriptUrl)}
-              onFocus={() => warmAiBackend(appsScriptUrl)}
-              onClick={() => setDrawerOpen(true)}
-              disabled={!bootstrap}
-              className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}
-            >
-              <Plus className="w-4 h-4" />
-              <span>Catat Transaksi</span>
-            </button>
           </div>
-        </header>
+        </aside>
+
+        {/* Main Content Area */}
+        <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-10">
+          {/* Tampilan 1: Compact Mobile Top Bar + Classic Desktop Top Bar */}
+          <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-13 lg:h-16 flex items-center justify-between gap-3 sticky top-0 z-30">
+            <div className="min-w-0 flex items-center gap-2.5">
+              <div className="lg:hidden">
+                <BrandAvatar
+                  brandIcon={appearance.brandIcon}
+                  accentBgClass={accent.swatchClass}
+                  sizeClass="w-8 h-8"
+                />
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-base lg:text-lg font-bold text-slate-900 truncate">
+                  {activeView === 'dashboard'
+                    ? appearance.appName
+                    : pageTitleMap[activeView]}
+                </h1>
+                {bootstrap && (
+                  <p className="text-xs text-slate-500 truncate hidden lg:block">
+                    {bootstrap.spreadsheetTitle} · {totalRowsInSheet} transaksi tercatat
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <PWAInstallButton className="lg:hidden" />
+
+              <button
+                type="button"
+                onClick={() =>
+                  void fetchSheetData(true, undefined, {
+                    silent: Boolean(bootstrap),
+                  })
+                }
+                disabled={isLoadingInitial || isRefreshingBackground}
+                aria-label="Muat ulang data spreadsheet"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${
+                    isLoadingInitial || isRefreshingBackground ? 'animate-spin' : ''
+                  }`}
+                />
+                <span className="hidden sm:inline">Muat Ulang</span>
+              </button>
+
+              {loginEnabled && (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  aria-label="Kunci dan keluar sesi"
+                  className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onMouseEnter={() => warmAiBackend(appsScriptUrl)}
+                onFocus={() => warmAiBackend(appsScriptUrl)}
+                onClick={() => setDrawerOpen(true)}
+                disabled={!bootstrap}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}
+              >
+                <Plus className="w-4 h-4" />
+                <span>Catat Transaksi</span>
+              </button>
+            </div>
+          </header>
 
         <main
           className={`flex-1 px-4 sm:px-6 lg:px-8 max-w-[1320px] w-full mx-auto ${
             isCompact ? 'py-3 sm:py-4 space-y-3 sm:space-y-4' : 'py-4 sm:py-6 space-y-4 sm:space-y-6'
           }`}
         >
+
           {/* Background Sync Progress Notice (non-blocking) */}
           {isSyncingHistory && (
-            <div className={`text-xs text-slate-600 ${surface.cardBgClass} border rounded-xl px-4 py-2.5 flex items-center justify-between gap-3`}>
+            <div className={`text-xs text-slate-600 ${activeCardClass} border rounded-xl px-4 py-2.5 flex items-center justify-between gap-3`}>
               <span className="truncate">
                 Menyelaraskan riwayat lama di background ({transactions.length} /{' '}
                 {totalRowsInSheet} baris)
@@ -1754,370 +1939,464 @@ export default function App() {
             </div>
           )}
 
-          {activeView === 'struktur' ? (
-            <SettingsView
-              bootstrap={bootstrap}
-              isUnlocked={isSettingsUnlocked}
-              onUnlock={() => setIsSettingsUnlocked(true)}
-              onLock={() => {
-                setIsSettingsUnlocked(false);
-                showToast('Pengaturan dikunci.');
-              }}
-              writeStatusLabel={writeStatusLabel}
-              appsScriptUrl={appsScriptUrl}
-              settings={appearance}
-              loginEnabled={loginEnabled}
-              sessionExpiresAt={sessionExpiresAt}
-              onChangeAppearance={handleChangeAppearance}
-              onAuthModeChanged={(enabled, expiresAt) => {
-                setLoginEnabled(enabled);
-                setSessionExpiresAt(expiresAt);
-                showToast(
-                  enabled
-                    ? 'Fitur login sandi telah diaktifkan kembali.'
-                    : 'Fitur login dinonaktifkan. Dashboard kini dapat dibuka langsung tanpa sandi.',
-                );
-                void fetchSheetData(true, undefined, { silent: true });
-              }}
-              onPasswordChanged={(expiresAt) => {
-                setSessionExpiresAt(expiresAt);
-                showToast('Sandi masuk berhasil diperbarui.');
-                void fetchSheetData(true, undefined, { silent: true });
-              }}
-              onSessionDurationUpdated={(minutes, expiresAt) => {
-                setSessionExpiresAt(expiresAt);
-                showToast(
-                  `Waktu sesi logout diatur ke ${formatSessionDurationLabel(minutes)}.`,
-                );
-                void fetchSheetData(true, undefined, { silent: true });
-              }}
-              onSettingsPasswordSaved={(message) => {
-                showToast(message);
-              }}
-              onOpenWriteSetup={() => {
-                setWriteSetupError(null);
-                setWriteSetupOpen(true);
-              }}
-              onAddCategory={() =>
-                setCategoryModal({ mode: 'add', rule: null })
-              }
-              onEditCategory={(rule) =>
-                setCategoryModal({ mode: 'edit', rule })
-              }
-              onRestoreLog={handleRestoreFromLog}
-            />
-          ) : (
-            <>
-              {/* Search & Filter Panel (Zero horizontal overflow on 360px phones) */}
-              <section className={`${surface.cardBgClass} border rounded-2xl p-3.5 sm:p-4 space-y-2.5 sm:space-y-3`}>
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                  <div className="relative flex-1 min-w-0">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={filters.search}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          search: e.target.value,
-                        }))
-                      }
-                      placeholder="Cari keterangan atau kategori..."
-                      className="w-full rounded-xl border border-slate-300 bg-white pl-10 pr-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-2 lg:hidden">
-                    <select
-                      aria-label="Filter periode"
-                      value={filters.period}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          period: e.target.value as PeriodPreset,
-                        }))
-                      }
-                      className="flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
-                    >
-                      <option value="this-month">Bulan Ini</option>
-                      <option value="last-month">Bulan Lalu</option>
-                      <option value="last-3-months">3 Bulan Terakhir</option>
-                      <option value="this-year">Tahun Ini</option>
-                      <option value="all">Semua Periode</option>
-                      <option value="custom">Rentang Tanggal Kustom</option>
-                    </select>
-
-                    <button
-                      type="button"
-                      onClick={() => setMobileFilterExpanded((v) => !v)}
-                      aria-expanded={mobileFilterExpanded}
-                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[44px] rounded-xl border text-xs font-semibold shrink-0 transition-colors ${
-                        mobileFilterExpanded || hasSecondaryFilters
-                          ? 'bg-blue-50 border-blue-200 text-[#1E3A8A]'
-                          : 'bg-white border-slate-300 text-slate-700'
-                      }`}
-                    >
-                      <SlidersHorizontal className="w-4 h-4" />
-                      <span>Filter</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className={`${
-                    mobileFilterExpanded ? 'grid' : 'hidden lg:grid'
-                  } grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5`}
-                >
-                  <select
-                    aria-label="Filter periode desktop"
-                    value={filters.period}
-                    onChange={(e) =>
-                      setFilters((prev) => ({
-                        ...prev,
-                        period: e.target.value as PeriodPreset,
-                      }))
+          {(() => {
+            const viewContent =
+              activeView === 'struktur' ? (
+                <SettingsView
+                  bootstrap={bootstrap}
+                  isUnlocked={isSettingsUnlocked}
+                  onUnlock={() => setIsSettingsUnlocked(true)}
+                  onLock={() => {
+                    setIsSettingsUnlocked(false);
+                    showToast('Pengaturan dikunci.');
+                  }}
+                  writeStatusLabel={writeStatusLabel}
+                  appsScriptUrl={appsScriptUrl}
+                  settings={appearance}
+                  loginEnabled={loginEnabled}
+                  sessionExpiresAt={sessionExpiresAt}
+                  onChangeAppearance={handleChangeAppearance}
+                  onAuthModeChanged={(enabled, expiresAt) => {
+                    setLoginEnabled(enabled);
+                    setSessionExpiresAt(expiresAt);
+                    showToast(
+                      enabled
+                        ? 'Fitur login sandi telah diaktifkan kembali.'
+                        : 'Fitur login dinonaktifkan. Dashboard kini dapat dibuka langsung tanpa sandi.',
+                    );
+                    void fetchSheetData(true, undefined, { silent: true });
+                  }}
+                  onSettingsLockModeChanged={(enabled) => {
+                    setSettingsLockEnabled(enabled);
+                    if (!enabled) {
+                      setIsSettingsUnlocked(true);
                     }
-                    className="hidden lg:block w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
-                  >
-                    <option value="this-month">Bulan Ini</option>
-                    <option value="last-month">Bulan Lalu</option>
-                    <option value="last-3-months">3 Bulan Terakhir</option>
-                    <option value="this-year">Tahun Ini</option>
-                    <option value="all">Semua Periode</option>
-                    <option value="custom">Rentang Tanggal Kustom</option>
-                  </select>
+                  }}
+                  onPasswordChanged={(expiresAt) => {
+                    setSessionExpiresAt(expiresAt);
+                    showToast('Sandi masuk berhasil diperbarui.');
+                    void fetchSheetData(true, undefined, { silent: true });
+                  }}
+                  onSessionDurationUpdated={(minutes, expiresAt) => {
+                    setSessionExpiresAt(expiresAt);
+                    showToast(
+                      `Waktu sesi logout diatur ke ${formatSessionDurationLabel(minutes)}.`,
+                    );
+                    void fetchSheetData(true, undefined, { silent: true });
+                  }}
+                  onSettingsPasswordSaved={(message) => {
+                    showToast(message);
+                  }}
+                  onOpenWriteSetup={() => {
+                    setWriteSetupError(null);
+                    setWriteSetupOpen(true);
+                  }}
+                  onSpreadsheetReconfigured={async () => {
+                    await fetchSheetData(true, undefined, {
+                      silent: Boolean(bootstrapRef.current),
+                    });
+                  }}
+                  onAddCategory={() =>
+                    setCategoryModal({ mode: 'add', rule: null })
+                  }
+                  onEditCategory={(rule) =>
+                    setCategoryModal({ mode: 'edit', rule })
+                  }
+                  onRestoreLog={handleRestoreFromLog}
+                />
+              ) : (
+                <>
+                  {/* Search & Filter Panel (Zero horizontal overflow on 360px phones) */}
+                  <section className={`${activeCardClass} border rounded-2xl p-3.5 sm:p-4 space-y-2.5 sm:space-y-3`}>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <div className="relative flex-1 min-w-0">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={filters.search}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              search: e.target.value,
+                            }))
+                          }
+                          placeholder="Cari keterangan atau kategori..."
+                          className={`w-full rounded-xl border border-slate-300 bg-white pl-10 pr-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                        />
+                      </div>
 
-                  {activeView === 'dashboard' && (
-                    <select
-                      aria-label="Filter jenis transaksi"
-                      value={filters.type}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          type: e.target.value as 'all' | TransactionType,
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
-                    >
-                      <option value="all">Semua Jenis</option>
-                      <option value="pengeluaran">Pengeluaran</option>
-                      <option value="pemasukan">Pemasukan</option>
-                    </select>
-                  )}
+                      <div className="flex items-center gap-2 lg:hidden">
+                        <select
+                          aria-label="Filter periode"
+                          value={filters.period}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              period: e.target.value as PeriodPreset,
+                            }))
+                          }
+                          className={`flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                        >
+                          <option value="this-month">Bulan Ini</option>
+                          <option value="last-month">Bulan Lalu</option>
+                          <option value="last-3-months">3 Bulan Terakhir</option>
+                          <option value="this-year">Tahun Ini</option>
+                          <option value="all">Semua Periode</option>
+                          <option value="custom">Rentang Tanggal Kustom</option>
+                        </select>
 
-                  {activeView !== 'pemasukan' && (
-                    <select
-                      aria-label="Filter kategori"
-                      value={filters.category}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          category: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
-                    >
-                      <option value="all">Semua Kategori (Kolom A)</option>
-                      {(bootstrap?.categories.categories || []).map((cat) => (
-                        <option key={cat} value={cat}>
-                          {cat}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-
-                  {hasNonDefaultFilters && (
-                    <button
-                      type="button"
-                      onClick={() => setFilters(INITIAL_FILTERS)}
-                      className="w-full px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
-                    >
-                      Reset Filter
-                    </button>
-                  )}
-                </div>
-
-                {filters.period === 'custom' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <input
-                      type="date"
-                      aria-label="Tanggal mulai"
-                      value={filters.customStart}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          customStart: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
-                    />
-                    <input
-                      type="date"
-                      aria-label="Tanggal selesai"
-                      value={filters.customEnd}
-                      onChange={(e) =>
-                        setFilters((prev) => ({
-                          ...prev,
-                          customEnd: e.target.value,
-                        }))
-                      }
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
-                    />
-                  </div>
-                )}
-              </section>
-
-              {/* 4 KPI Summary Cards: 2 boxes per row (2x2 grid) */}
-              {appearance.showKpiCards && (
-                <section className="grid grid-cols-2 gap-2.5 sm:gap-4">
-                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
-                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
-                      <span className="leading-snug min-w-0">Total Pemasukan</span>
-                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-emerald-50 border border-emerald-100 flex items-center justify-center shrink-0">
-                        <ArrowDownLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-600" />
-                      </span>
-                    </div>
-                    {isLoadingInitial ? (
-                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
-                    ) : (
-                      <>
-                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-emerald-700 break-words">
-                          {formatIDR(summaryMetrics.totalIncome)}
-                        </div>
-                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
-                          {summaryMetrics.incomeCount} transaksi masuk
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
-                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
-                      <span className="leading-snug min-w-0">Total Pengeluaran</span>
-                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-red-50 border border-red-100 flex items-center justify-center shrink-0">
-                        <ArrowUpRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-red-600" />
-                      </span>
-                    </div>
-                    {isLoadingInitial ? (
-                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
-                    ) : (
-                      <>
-                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-red-700 break-words">
-                          {formatIDR(summaryMetrics.totalExpense)}
-                        </div>
-                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
-                          {summaryMetrics.expenseCount} transaksi keluar
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
-                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
-                      <span className="leading-snug min-w-0">Selisih Saldo Bersih</span>
-                      <span className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg border flex items-center justify-center shrink-0 ${accent.softBadgeClass}`}>
-                        <Wallet className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${accent.textClass}`} />
-                      </span>
-                    </div>
-                    {isLoadingInitial ? (
-                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
-                    ) : (
-                      <>
-                        <div
-                          className={`font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight break-words ${
-                            summaryMetrics.netBalance >= 0
-                              ? 'text-slate-900'
-                              : 'text-red-700'
+                        <button
+                          type="button"
+                          onClick={() => setMobileFilterExpanded((v) => !v)}
+                          aria-expanded={mobileFilterExpanded}
+                          className={`inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[44px] rounded-xl border text-xs font-semibold shrink-0 transition-colors ${
+                            mobileFilterExpanded || hasSecondaryFilters
+                              ? accent.softBadgeClass
+                              : 'bg-white border-slate-300 text-slate-700'
                           }`}
                         >
-                          {formatIDR(summaryMetrics.netBalance)}
-                        </div>
-                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1">
-                          {summaryMetrics.netBalance >= 0
-                            ? 'Surplus kas bersih'
-                            : 'Defisit kas bersih'}
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
-                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
-                      <span className="leading-snug min-w-0">Rasio Keluar / Masuk</span>
-                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
-                        <Percent className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600" />
-                      </span>
+                          <SlidersHorizontal className="w-4 h-4" />
+                          <span>Filter</span>
+                        </button>
+                      </div>
                     </div>
-                    {isLoadingInitial ? (
-                      <div className="h-5 sm:h-7 w-20 sm:w-28 bg-slate-100 rounded animate-pulse" />
-                    ) : (
-                      <>
-                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-slate-900">
-                          {summaryMetrics.totalIncome > 0
-                            ? `${summaryMetrics.expenseRatio.toFixed(1)}%`
-                            : '—'}
-                        </div>
-                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
-                          {summaryMetrics.totalCount} total catatan
-                        </div>
-                      </>
+
+                    {/* Desktop always-visible filter row */}
+                    <div className="hidden lg:grid grid-cols-4 gap-2.5">
+                      <select
+                        aria-label="Filter periode desktop"
+                        value={filters.period}
+                        onChange={(e) =>
+                          setFilters((prev) => ({
+                            ...prev,
+                            period: e.target.value as PeriodPreset,
+                          }))
+                        }
+                        className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                      >
+                        <option value="this-month">Bulan Ini</option>
+                        <option value="last-month">Bulan Lalu</option>
+                        <option value="last-3-months">3 Bulan Terakhir</option>
+                        <option value="this-year">Tahun Ini</option>
+                        <option value="all">Semua Periode</option>
+                        <option value="custom">Rentang Tanggal Kustom</option>
+                      </select>
+
+                      {activeView === 'dashboard' && (
+                        <select
+                          aria-label="Filter jenis transaksi desktop"
+                          value={filters.type}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              type: e.target.value as 'all' | TransactionType,
+                            }))
+                          }
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                        >
+                          <option value="all">Semua Jenis</option>
+                          <option value="pengeluaran">Pengeluaran</option>
+                          <option value="pemasukan">Pemasukan</option>
+                        </select>
+                      )}
+
+                      {activeView !== 'pemasukan' && (
+                        <select
+                          aria-label="Filter kategori desktop"
+                          value={filters.category}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              category: e.target.value,
+                            }))
+                          }
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                        >
+                          <option value="all">Semua Kategori (Kolom A)</option>
+                          {(bootstrap?.categories.categories || []).map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      {hasNonDefaultFilters && (
+                        <button
+                          type="button"
+                          onClick={() => setFilters(INITIAL_FILTERS)}
+                          className="w-full px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+                        >
+                          Reset Filter
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Mobile expandable secondary filters */}
+                    <AnimatePresence initial={false}>
+                      {mobileFilterExpanded && (
+                        <motion.div
+                          key="mobile-filters"
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                          className="lg:hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+                        >
+                          {activeView === 'dashboard' && (
+                            <select
+                              aria-label="Filter jenis transaksi"
+                              value={filters.type}
+                              onChange={(e) =>
+                                setFilters((prev) => ({
+                                  ...prev,
+                                  type: e.target.value as 'all' | TransactionType,
+                                }))
+                              }
+                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                            >
+                              <option value="all">Semua Jenis</option>
+                              <option value="pengeluaran">Pengeluaran</option>
+                              <option value="pemasukan">Pemasukan</option>
+                            </select>
+                          )}
+
+                          {activeView !== 'pemasukan' && (
+                            <select
+                              aria-label="Filter kategori"
+                              value={filters.category}
+                              onChange={(e) =>
+                                setFilters((prev) => ({
+                                  ...prev,
+                                  category: e.target.value,
+                                }))
+                              }
+                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
+                            >
+                              <option value="all">Semua Kategori (Kolom A)</option>
+                              {(bootstrap?.categories.categories || []).map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {hasNonDefaultFilters && (
+                            <button
+                              type="button"
+                              onClick={() => setFilters(INITIAL_FILTERS)}
+                              className="w-full px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+                            >
+                              Reset Filter
+                            </button>
+                          )}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    {filters.period === 'custom' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <input
+                          type="date"
+                          aria-label="Tanggal mulai"
+                          value={filters.customStart}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              customStart: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                        />
+                        <input
+                          type="date"
+                          aria-label="Tanggal selesai"
+                          value={filters.customEnd}
+                          onChange={(e) =>
+                            setFilters((prev) => ({
+                              ...prev,
+                              customEnd: e.target.value,
+                            }))
+                          }
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                        />
+                      </div>
                     )}
-                  </div>
-                </section>
-              )}
+                  </section>
 
-              {/* Charts on Dashboard view */}
-              {activeView === 'dashboard' && appearance.showCharts && (
-                <DashboardCharts
-                  transactions={filteredTransactions}
-                  overallSummary={liveOverallSummary}
-                  useOverallSummary={useOverallForSummary}
-                  isLoading={isLoadingInitial}
-                  selectedCategory={filters.category}
-                  accentBarClass={accent.barClass}
-                  cardBgClass={surface.cardBgClass}
-                  onSelectCategory={(category) => {
-                    setFilters((prev) => ({
-                      ...prev,
-                      type: prev.category === category ? 'all' : 'pengeluaran',
-                      category: prev.category === category ? 'all' : category,
-                    }));
-                  }}
-                />
-              )}
+                  {/* KPI Summary Cards (Tampilan 1: 4 Equal Summary Cards in 2x2 Grid) */}
+                  {appearance.showKpiCards && (
+                    <section className="grid grid-cols-2 gap-2.5 sm:gap-4">
+                      <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                        <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                          <span className="leading-snug min-w-0">Total Pemasukan</span>
+                          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-emerald-50 border border-emerald-100 flex items-center justify-center shrink-0">
+                            <ArrowDownLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-600" />
+                          </span>
+                        </div>
+                        {isLoadingInitial ? (
+                          <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                        ) : (
+                          <>
+                            <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-emerald-700 break-words">
+                              {formatIDR(summaryMetrics.totalIncome)}
+                            </div>
+                            <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                              {summaryMetrics.incomeCount} transaksi masuk
+                            </div>
+                          </>
+                        )}
+                      </div>
 
-              {/* Ledger (Stacked Cards on Mobile, Table on Desktop) */}
-              <TransactionTable
-                transactions={filteredTransactions}
-                totalAvailableCount={totalRowsInSheet}
-                isSyncingHistory={isSyncingHistory}
-                isLoading={isLoadingInitial}
-                sortField={filters.sortField}
-                sortDir={filters.sortDir}
-                filterResetKey={filterResetKey}
-                onToggleSort={handleToggleSort}
-                onEdit={(record) => setEditingRecord(record)}
-                onDelete={(record) => {
-                  setMutationError(null);
-                  setPendingMutation({ kind: 'delete', record });
-                }}
-                onRetrySync={handleRetrySync}
-                onDismissFailedSync={handleDismissFailedSync}
-                onAddNew={() => setDrawerOpen(true)}
-                onResetFilters={() =>
-                  setFilters({ ...INITIAL_FILTERS, period: 'all' })
-                }
-                hasActiveFilters={hasActiveFilters}
-              />
-            </>
-          )}
+                      <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                        <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                          <span className="leading-snug min-w-0">Total Pengeluaran</span>
+                          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-red-50 border border-red-100 flex items-center justify-center shrink-0">
+                            <ArrowUpRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-red-600" />
+                          </span>
+                        </div>
+                        {isLoadingInitial ? (
+                          <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                        ) : (
+                          <>
+                            <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-red-700 break-words">
+                              {formatIDR(summaryMetrics.totalExpense)}
+                            </div>
+                            <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                              {summaryMetrics.expenseCount} transaksi keluar
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                        <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                          <span className="leading-snug min-w-0">Selisih Saldo Bersih</span>
+                          <span className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg border flex items-center justify-center shrink-0 ${accent.softBadgeClass}`}>
+                            <Wallet className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${accent.textClass}`} />
+                          </span>
+                        </div>
+                        {isLoadingInitial ? (
+                          <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                        ) : (
+                          <>
+                            <div
+                              className={`font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight break-words ${
+                                summaryMetrics.netBalance >= 0
+                                  ? 'text-slate-900'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {formatIDR(summaryMetrics.netBalance)}
+                            </div>
+                            <div className="text-[11px] sm:text-xs text-slate-500 mt-1">
+                              {summaryMetrics.netBalance >= 0
+                                ? 'Surplus kas bersih'
+                                : 'Defisit kas bersih'}
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                        <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                          <span className="leading-snug min-w-0">Rasio Keluar / Masuk</span>
+                          <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                            <Percent className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600" />
+                          </span>
+                        </div>
+                        {isLoadingInitial ? (
+                          <div className="h-5 sm:h-7 w-20 sm:w-28 bg-slate-100 rounded animate-pulse" />
+                        ) : (
+                          <>
+                            <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-slate-900">
+                              {summaryMetrics.totalIncome > 0
+                                ? `${summaryMetrics.expenseRatio.toFixed(1)}%`
+                                : '—'}
+                            </div>
+                            <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                              {summaryMetrics.totalCount} total catatan
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </section>
+                  )}
+
+                  {/* Charts on Dashboard view */}
+                  {activeView === 'dashboard' && appearance.showCharts && (
+                    <DashboardCharts
+                      transactions={filteredTransactions}
+                      overallSummary={liveOverallSummary}
+                      useOverallSummary={useOverallForSummary}
+                      isLoading={isLoadingInitial}
+                      selectedCategory={filters.category}
+                      accentBarClass={accent.barClass}
+                      cardBgClass={activeCardClass}
+                      onSelectCategory={(category) => {
+                        setFilters((prev) => ({
+                          ...prev,
+                          type: prev.category === category ? 'all' : 'pengeluaran',
+                          category: prev.category === category ? 'all' : category,
+                        }));
+                      }}
+                    />
+                  )}
+
+                  {/* Ledger (Stacked Cards on Mobile, Table on Desktop) */}
+                  <TransactionTable
+                    transactions={filteredTransactions}
+                    totalAvailableCount={totalRowsInSheet}
+                    isSyncingHistory={isSyncingHistory}
+                    isLoading={isLoadingInitial}
+                    sortField={filters.sortField}
+                    sortDir={filters.sortDir}
+                    filterResetKey={filterResetKey}
+                    cardBgClass={activeCardClass}
+                    onToggleSort={handleToggleSort}
+                    onEdit={(record) => setEditingRecord(record)}
+                    onDelete={(record) => {
+                      setMutationError(null);
+                      setPendingMutation({ kind: 'delete', record });
+                    }}
+                    onRetrySync={handleRetrySync}
+                    onDismissFailedSync={handleDismissFailedSync}
+                    onAddNew={() => setDrawerOpen(true)}
+                    onResetFilters={() =>
+                      setFilters({ ...INITIAL_FILTERS, period: 'all' })
+                    }
+                    hasActiveFilters={hasActiveFilters}
+                  />
+                </>
+              );
+
+            return (
+              <AnimatePresence mode="wait">
+                <motion.div
+                  key={activeView}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={TRANSITION_VIEW}
+                  className={
+                    isCompact
+                      ? 'space-y-3 sm:space-y-4'
+                      : 'space-y-4 sm:space-y-6'
+                  }
+                >
+                  {viewContent}
+                </motion.div>
+              </AnimatePresence>
+            );
+          })()}
         </main>
       </div>
 
       {/* Fixed Mobile Bottom Navigation + Thumb-Reach "+ Catat" CTA (<= 56px height) */}
       <nav
         aria-label="Navigasi utama mobile"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200"
       >
         <div className="grid grid-cols-5 items-center h-14 px-1">
           {navItems.slice(0, 2).map((item) => {
@@ -2127,7 +2406,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleSelectView(item.id)}
-                className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
+                className={`relative flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
                   isActive ? `${accent.textClass} font-semibold` : 'text-slate-500'
                 }`}
               >
@@ -2159,7 +2438,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleSelectView(item.id)}
-                className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
+                className={`relative flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
                   isActive ? `${accent.textClass} font-semibold` : 'text-slate-500'
                 }`}
               >
@@ -2230,5 +2509,6 @@ export default function App() {
       {/* Toast Notification */}
       {toastBanner}
     </div>
+    </MotionConfig>
   );
 }

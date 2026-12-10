@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import {
   CategoryAggregate,
@@ -13,6 +14,7 @@ import {
   formatMonthLabel,
   getTodayISO,
 } from '../lib/formatters';
+import { EASE_OUT_EXPO } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
 
 const WEEKDAY_SHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
@@ -70,7 +72,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
   isLoading,
   selectedCategory = 'all',
   onSelectCategory,
-  accentBarClass = 'bg-[#1E3A8A]',
+  accentBarClass = 'bg-[#1E3A8A] bk-accent-bg',
   cardBgClass = 'bg-white border-slate-200',
 }) => {
   const [monthRange, setMonthRange] = useState<'all' | '12m'>('all');
@@ -313,25 +315,34 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {selectedMonth && (
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-                <span className="font-semibold text-slate-900">
-                  {selectedMonth.label}
-                </span>
-                <span aria-hidden="true" className="text-slate-300">
-                  ·
-                </span>
-                <span className="text-emerald-700 font-mono tabular-nums">
-                  Masuk {formatIDR(selectedMonth.income)}
-                </span>
-                <span aria-hidden="true" className="text-slate-300">
-                  ·
-                </span>
-                <span className="text-red-700 font-mono tabular-nums">
-                  Keluar {formatIDR(selectedMonth.expense)}
-                </span>
-              </div>
-            )}
+            <AnimatePresence initial={false}>
+              {selectedMonth && (
+                <motion.div
+                  key={selectedMonth.monthKey}
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                  className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2"
+                >
+                  <span className="font-semibold text-slate-900">
+                    {selectedMonth.label}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span className="text-emerald-700 font-mono tabular-nums">
+                    Masuk {formatIDR(selectedMonth.income)}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">
+                    ·
+                  </span>
+                  <span className="text-red-700 font-mono tabular-nums">
+                    Keluar {formatIDR(selectedMonth.expense)}
+                  </span>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             <div className="w-full overflow-hidden">
               <svg
@@ -482,7 +493,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
               expandCategoryList ? '' : 'max-h-[280px] overflow-y-auto'
             }`}
           >
-            {categoryBreakdown.map((item) => {
+            {categoryBreakdown.map((item, catIdx) => {
               const isSelected = selectedCategory === item.category;
               const isExpanded = expandedCategory === item.category;
               const categoryItems =
@@ -553,8 +564,16 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                     </div>
                   </button>
 
-                  {isExpanded && (
-                    <div className="mt-2 pt-2 border-t border-slate-200/80 space-y-2">
+                  <AnimatePresence initial={false}>
+                    {isExpanded && (
+                      <motion.div
+                        key={`cat-exp-${item.category}`}
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: -4 }}
+                        transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                        className="mt-2 pt-2 border-t border-slate-200/80 space-y-2"
+                      >
                       {categoryItems.length === 0 ? (
                         <p className="text-xs text-slate-500 py-1">
                           Rincian transaksi kategori ini belum dimuat pada tampilan saat ini.
@@ -621,8 +640,9 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                           </button>
                         </div>
                       )}
-                    </div>
-                  )}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </div>
               );
             })}
@@ -769,51 +789,60 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                       </div>
                     </button>
 
-                    {isExpanded && (
-                      <div className="mt-2 ml-1 sm:ml-6 pl-3 border-l border-slate-200 divide-y divide-slate-100">
-                        {day.items.map((item) => {
-                          const isExp = item.type === 'pengeluaran';
-                          return (
-                            <div
-                              key={item.clientKey || item.id}
-                              className="py-2 flex items-center justify-between gap-2 text-xs"
-                            >
-                              <div className="min-w-0 flex items-center gap-2">
-                                {isExp ? (
-                                  <CategoryIconBadge
-                                    category={item.category}
-                                    size="sm"
-                                  />
-                                ) : (
-                                  <span className="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200/80 inline-flex items-center justify-center text-[11px] font-semibold text-emerald-700 shrink-0">
-                                    +
-                                  </span>
-                                )}
-                                <div className="min-w-0">
-                                  <div className="text-slate-800 font-medium truncate">
-                                    {item.description ||
-                                      (isExp ? item.category : 'Pemasukan')}
-                                  </div>
-                                  <div className="text-[11px] text-slate-500">
-                                    {isExp && item.category
-                                      ? item.category
-                                      : 'Pemasukan'}
+                    <AnimatePresence initial={false}>
+                      {isExpanded && (
+                        <motion.div
+                          key={`day-exp-${day.date}`}
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{ duration: 0.16, ease: EASE_OUT_EXPO }}
+                          className="mt-2 ml-1 sm:ml-6 pl-3 border-l border-slate-200 divide-y divide-slate-100"
+                        >
+                          {day.items.map((item) => {
+                            const isExp = item.type === 'pengeluaran';
+                            return (
+                              <div
+                                key={item.clientKey || item.id}
+                                className="py-2 flex items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="min-w-0 flex items-center gap-2">
+                                  {isExp ? (
+                                    <CategoryIconBadge
+                                      category={item.category}
+                                      size="sm"
+                                    />
+                                  ) : (
+                                    <span className="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-200/80 inline-flex items-center justify-center text-[11px] font-semibold text-emerald-700 shrink-0">
+                                      +
+                                    </span>
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-slate-800 font-medium truncate">
+                                      {item.description ||
+                                        (isExp ? item.category : 'Pemasukan')}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {isExp && item.category
+                                        ? item.category
+                                        : 'Pemasukan'}
+                                    </div>
                                   </div>
                                 </div>
+                                <span
+                                  className={`font-mono tabular-nums font-semibold shrink-0 ${
+                                    isExp ? 'text-red-700' : 'text-emerald-700'
+                                  }`}
+                                >
+                                  {isExp ? '-' : '+'}
+                                  {formatIDR(item.amount)}
+                                </span>
                               </div>
-                              <span
-                                className={`font-mono tabular-nums font-semibold shrink-0 ${
-                                  isExp ? 'text-red-700' : 'text-emerald-700'
-                                }`}
-                              >
-                                {isExp ? '-' : '+'}
-                                {formatIDR(item.amount)}
-                              </span>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
+                            );
+                          })}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
                   </div>
                 );
               })}

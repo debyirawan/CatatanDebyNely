@@ -3,11 +3,13 @@ import { isLegacyAppsScriptError, postToAppsScript } from './appsScriptClient';
 let inMemorySessionToken: string | null = null;
 let inMemoryAuthenticated = false;
 let inMemoryExpiresAt: number | null = null;
+let inMemorySettingsLockEnabled = true;
 let sessionExpiredHandler: (() => void) | null = null;
 
 export interface SessionStatusResponse {
   authenticated: boolean;
   loginEnabled: boolean;
+  settingsLockEnabled: boolean;
   expiresAt?: number;
 }
 
@@ -41,6 +43,7 @@ export async function checkSessionStatus(
     return {
       authenticated: true,
       loginEnabled: true,
+      settingsLockEnabled: inMemorySettingsLockEnabled,
       expiresAt: inMemoryExpiresAt,
     };
   }
@@ -50,25 +53,39 @@ export async function checkSessionStatus(
     const data = await postToAppsScript<{
       ok?: boolean;
       loginEnabled?: boolean;
+      settingsLockEnabled?: boolean;
       unauthorized?: boolean;
     }>(appsScriptUrl, {
       action: 'getAuthStatus',
     });
 
-    if (data.ok === true && data.loginEnabled === false) {
-      inMemoryAuthenticated = true;
-      inMemorySessionToken = null;
-      inMemoryExpiresAt = null;
+    if (data.ok === true) {
+      inMemorySettingsLockEnabled = data.settingsLockEnabled !== false;
+      if (data.loginEnabled === false) {
+        inMemoryAuthenticated = true;
+        inMemorySessionToken = null;
+        inMemoryExpiresAt = null;
+        return {
+          authenticated: true,
+          loginEnabled: false,
+          settingsLockEnabled: inMemorySettingsLockEnabled,
+        };
+      }
       return {
-        authenticated: true,
-        loginEnabled: false,
+        authenticated: false,
+        loginEnabled: true,
+        settingsLockEnabled: inMemorySettingsLockEnabled,
       };
     }
   } catch {
     // Fail closed if Apps Script is unreachable or legacy
   }
 
-  return { authenticated: false, loginEnabled: true };
+  return {
+    authenticated: false,
+    loginEnabled: true,
+    settingsLockEnabled: true,
+  };
 }
 
 export async function loginWithPassword(
@@ -446,11 +463,19 @@ async function verifyLocalSettingsHash(
 }
 
 export interface SettingsLockStatus {
+  settingsLockEnabled: boolean;
   requiresSetup: boolean;
   hasCustomSettingsPassword: boolean;
   hasDashboardPassword: boolean;
   serverHasCustomSettingsPassword: boolean;
   localHasCustomSettingsPassword: boolean;
+}
+
+export class SettingsLockSetupPasswordRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SettingsLockSetupPasswordRequiredError';
+  }
 }
 
 export async function checkSettingsLockStatus(
@@ -460,26 +485,31 @@ export async function checkSettingsLockStatus(
   const localHas = Boolean(localRecord);
   let hasDashboardPassword = true;
   let serverHasCustom = false;
+  let settingsLockEnabled = true;
 
   try {
     const data = await postToAppsScript<{
       ok?: boolean;
+      settingsLockEnabled?: boolean;
       passwordConfigured?: boolean;
       settingsPasswordConfigured?: boolean;
     }>(appsScriptUrl, { action: 'getAuthStatus' });
 
     if (data.ok === true) {
+      settingsLockEnabled = data.settingsLockEnabled !== false;
       hasDashboardPassword = data.passwordConfigured !== false;
       serverHasCustom = data.settingsPasswordConfigured === true;
+      inMemorySettingsLockEnabled = settingsLockEnabled;
     }
   } catch {
     // Keep conservative default if network check fails
   }
 
   const hasCustom = serverHasCustom || localHas;
-  const requiresSetup = !hasCustom && !hasDashboardPassword;
+  const requiresSetup = settingsLockEnabled && !hasCustom && !hasDashboardPassword;
 
   return {
+    settingsLockEnabled,
     requiresSetup,
     hasCustomSettingsPassword: hasCustom,
     hasDashboardPassword,
@@ -491,13 +521,17 @@ export async function checkSettingsLockStatus(
 export async function verifySettingsEntryPassword(
   password: string,
   appsScriptUrl: string,
-): Promise<{ mode: 'custom' | 'dashboard' }> {
+): Promise<{ mode: 'custom' | 'dashboard' | 'disabled' }> {
+  const status = await checkSettingsLockStatus(appsScriptUrl);
+  if (!status.settingsLockEnabled) {
+    return { mode: 'disabled' };
+  }
+
   const trimmed = password.trim();
   if (!trimmed || password.length > 256) {
     throw new Error('Masukkan sandi pengaturan terlebih dahulu.');
   }
 
-  const status = await checkSettingsLockStatus(appsScriptUrl);
   if (status.requiresSetup) {
     throw new Error(
       'Sandi pengaturan belum dibuat. Buat sandi baru terlebih dahulu.',
@@ -664,5 +698,74 @@ export async function saveSettingsPassword(
 
   await saveLocalSettingsHash((params.newPassword || '').trim());
   return { syncedToServer: false, hasCustomSettingsPassword: true };
+}
+
+export async function updateSettingsLockModeInAppsScript(
+  params: {
+    enabled: boolean;
+    currentPassword?: string;
+    newPassword?: string;
+  },
+  appsScriptUrl: string,
+): Promise<{
+  settingsLockEnabled: boolean;
+  hasCustomSettingsPassword?: boolean;
+}> {
+  if (!params.enabled && !String(params.currentPassword || '').trim()) {
+    throw new Error(
+      'Masukkan sandi pengaturan saat ini untuk menonaktifkan kunci sandi Pengaturan.',
+    );
+  }
+
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    needsSettingsPasswordSetup?: boolean;
+    settingsLockEnabled?: boolean;
+    settingsPasswordConfigured?: boolean;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'updateSettingsLockMode',
+    token: getInMemorySessionToken(),
+    enabled: params.enabled,
+    currentPassword: params.currentPassword || '',
+    newPassword: (params.newPassword || '').trim(),
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.needsSettingsPasswordSetup) {
+    throw new SettingsLockSetupPasswordRequiredError(
+      res.error ||
+        'Buat sandi pengaturan baru (minimal 4 karakter) sebelum mengaktifkan kunci sandi Pengaturan.',
+    );
+  }
+
+  if (res.ok !== true) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur nonaktifkan/aktifkan sandi pengaturan memerlukan kode Apps Script terbaru. Salin kode terbaru dari Pengaturan lalu Deploy New Version.',
+      );
+    }
+    throw new Error(
+      rawErr || 'Gagal memperbarui status kunci sandi Pengaturan.',
+    );
+  }
+
+  const nextEnabled = res.settingsLockEnabled !== false;
+  inMemorySettingsLockEnabled = nextEnabled;
+  return {
+    settingsLockEnabled: nextEnabled,
+    hasCustomSettingsPassword:
+      typeof res.settingsPasswordConfigured === 'boolean'
+        ? res.settingsPasswordConfigured
+        : undefined,
+  };
 }
 

@@ -1,17 +1,22 @@
 import React, { useState } from 'react';
+import { motion } from 'motion/react';
 import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import {
   ACCENT_THEMES,
   AppearanceSettings,
+  buildThemeRootStyle,
   formatSessionDurationLabel,
+  getThemeRootDataAttrs,
   SURFACE_THEMES,
 } from '../lib/appearance';
+import { EASE_OUT_EXPO } from '../lib/motionPresets';
 import { BrandAvatar } from './ThemeSettingsModal';
 
 interface LoginGateProps {
   appsScriptUrl: string;
   appearance: AppearanceSettings;
   onLogin: (password: string, appsScriptUrl: string) => Promise<void>;
+  onOpenWriteSetup?: () => void;
   externalNotice: string | null;
 }
 
@@ -19,6 +24,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
   appsScriptUrl,
   appearance,
   onLogin,
+  onOpenWriteSetup,
   externalNotice,
 }) => {
   const [password, setPassword] = useState('');
@@ -54,9 +60,16 @@ export const LoginGate: React.FC<LoginGateProps> = ({
 
   return (
     <div
-      className={`min-h-screen ${surface.pageBgClass} text-[#0F172A] flex flex-col items-center justify-center px-4 py-8 overflow-x-hidden`}
+      style={buildThemeRootStyle(appearance)}
+      {...getThemeRootDataAttrs(appearance)}
+      className={`bk-theme-root min-h-screen ${surface.pageBgClass} text-[#0F172A] flex flex-col items-center justify-center px-4 py-8 overflow-x-hidden`}
     >
-      <div className="w-full max-w-md">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22, ease: EASE_OUT_EXPO }}
+        className="w-full max-w-md"
+      >
         <div
           className={`${surface.cardBgClass} border rounded-2xl p-5 sm:p-7 shadow-xs space-y-5`}
         >
@@ -71,10 +84,14 @@ export const LoginGate: React.FC<LoginGateProps> = ({
                 {appearance.appName}
               </h1>
               <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1.5">
-                <ShieldCheck className={`w-3.5 h-3.5 ${accent.textClass} shrink-0`} />
+                <ShieldCheck
+                  className={`w-3.5 h-3.5 ${accent.textClass} shrink-0`}
+                />
                 <span>
                   Akses terlindungi · sesi aktif{' '}
-                  {formatSessionDurationLabel(appearance.sessionDurationMinutes)}
+                  {formatSessionDurationLabel(
+                    appearance.sessionDurationMinutes,
+                  )}
                 </span>
               </p>
             </div>
@@ -149,8 +166,20 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               </span>
             </button>
           </form>
+
+          {onOpenWriteSetup && (
+            <div className="pt-2 border-t border-slate-100 text-center">
+              <button
+                type="button"
+                onClick={onOpenWriteSetup}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 underline underline-offset-4"
+              >
+                Ganti URL Apps Script Web App
+              </button>
+            </div>
+          )}
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };
