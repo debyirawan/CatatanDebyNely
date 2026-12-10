@@ -1,0 +1,8 @@
+{
+  "name": "Catatan deby nely",
+  "description": "Dashboard keuangan Google Sheets untuk memantau arus kas serta input masal, input teks AI, edit, dan hapus data pengeluaran dan pemasukan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

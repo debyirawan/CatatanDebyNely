@@ -1,0 +1,2234 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  LogOut,
+  Percent,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  SlidersHorizontal,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  BootstrapPayload,
+  CategoryRule,
+  DataLogEntry,
+  DraftTransaction,
+  FilterState,
+  PeriodPreset,
+  TransactionRecord,
+  TransactionType,
+} from './types/finance';
+import {
+  clearSheetCache,
+  EXPENSE_SHEET_TITLE,
+  fetchSpreadsheetRevision,
+  INCOME_SHEET_TITLE,
+  loadBootstrapData,
+  loadHistoryChunk,
+  restoreFromLogEntry,
+  saveCategoryIconInSheet,
+  saveCategoryInSheet,
+  writeViaAppsScript,
+} from './lib/sheetsEngine';
+import { computeOverallSummary } from './lib/sheetParser';
+import {
+  applyPendingOpsToSummary,
+  applyPendingOpsToTransactions,
+  buildTransactionSignature,
+  createOptimisticAppendRecords,
+  PendingSyncOp,
+  preserveClientKeys,
+  ReconciledKeyEntry,
+} from './lib/optimisticSync';
+import {
+  cleanAppsScriptUrl,
+  DEFAULT_APPS_SCRIPT_URL,
+  isValidAppsScriptUrl,
+} from './lib/appsScriptTemplate';
+import { warmAiBackend } from './lib/aiParser';
+import {
+  checkSessionStatus,
+  clearInMemorySessionToken,
+  loginWithPassword,
+  logoutSession,
+  setSessionExpiredHandler,
+} from './lib/authSession';
+import {
+  ACCENT_THEMES,
+  AppearanceSettings,
+  formatSessionDurationLabel,
+  loadSavedAppearance,
+  saveAppearanceSettings,
+  SURFACE_THEMES,
+} from './lib/appearance';
+import { formatIDR, getMonthBounds, getTodayISO } from './lib/formatters';
+import {
+  LayoutDashboard,
+} from 'lucide-react';
+import { DashboardCharts } from './components/DashboardCharts';
+import { TransactionTable } from './components/TransactionTable';
+import { SettingsView } from './components/SettingsView';
+import { TransactionDrawer } from './components/TransactionDrawer';
+import { EditTransactionModal } from './components/EditTransactionModal';
+import {
+  ConfirmMutationModal,
+  PendingMutation,
+} from './components/ConfirmMutationModal';
+import { WriteSetupModal } from './components/WriteSetupModal';
+import { LoginGate } from './components/LoginGate';
+import { BrandAvatar } from './components/ThemeSettingsModal';
+import { CategoryModal, CategoryModalState } from './components/CategoryModal';
+import {
+  CategoryIconKey,
+  setCategoryIconOverride,
+} from './components/CategoryIcon';
+
+type NavView = 'dashboard' | 'pengeluaran' | 'pemasukan' | 'struktur';
+type AuthStatus = 'checking' | 'locked' | 'authenticated';
+
+const APPS_SCRIPT_STORAGE_KEY = 'bukukas_apps_script_url';
+
+const INITIAL_FILTERS: FilterState = {
+  period: 'this-month',
+  customStart: '',
+  customEnd: '',
+  type: 'all',
+  category: 'all',
+  search: '',
+  sortField: 'date',
+  sortDir: 'desc',
+};
+
+interface ToastState {
+  id: number;
+  message: string;
+  tone: 'success' | 'error';
+}
+
+function scheduleIdleStep(fn: () => void): number {
+  const win = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof win.requestIdleCallback === 'function') {
+    return win.requestIdleCallback(fn, { timeout: 600 });
+  }
+  return window.setTimeout(fn, 80);
+}
+
+export default function App() {
+  const [appsScriptUrl, setAppsScriptUrl] = useState<string>(() => {
+    try {
+      const saved = cleanAppsScriptUrl(
+        localStorage.getItem(APPS_SCRIPT_STORAGE_KEY) || '',
+      );
+      if (saved && isValidAppsScriptUrl(saved)) {
+        return saved;
+      }
+      return DEFAULT_APPS_SCRIPT_URL;
+    } catch {
+      return DEFAULT_APPS_SCRIPT_URL;
+    }
+  });
+
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const [loginEnabled, setLoginEnabled] = useState(true);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
+  const [bootstrap, setBootstrap] = useState<BootstrapPayload | null>(null);
+  const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
+  const [isLoadingInitial, setIsLoadingInitial] = useState(true);
+  const [isRefreshingBackground, setIsRefreshingBackground] = useState(false);
+  const [isSyncingHistory, setIsSyncingHistory] = useState(false);
+  const [hasFullHistory, setHasFullHistory] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [pendingOps, setPendingOps] = useState<PendingSyncOp[]>([]);
+
+  const [activeView, setActiveView] = useState<NavView>('dashboard');
+  const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
+  const [mobileFilterExpanded, setMobileFilterExpanded] = useState(false);
+
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [isSavingBatch, setIsSavingBatch] = useState(false);
+
+  const [editingRecord, setEditingRecord] = useState<TransactionRecord | null>(
+    null,
+  );
+  const [pendingMutation, setPendingMutation] =
+    useState<PendingMutation | null>(null);
+  const [isMutating, setIsMutating] = useState(false);
+  const [mutationError, setMutationError] = useState<string | null>(null);
+
+  const [writeSetupOpen, setWriteSetupOpen] = useState(false);
+  const [writeSetupError, setWriteSetupError] = useState<string | null>(null);
+  const [deferredDrafts, setDeferredDrafts] = useState<
+    DraftTransaction[] | null
+  >(null);
+
+  const [appearance, setAppearance] = useState<AppearanceSettings>(() =>
+    loadSavedAppearance(),
+  );
+  const [isSettingsUnlocked, setIsSettingsUnlocked] = useState(false);
+  const [categoryModal, setCategoryModal] =
+    useState<CategoryModalState | null>(null);
+
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  const syncGenRef = useRef(0);
+  const pendingOpsRef = useRef<PendingSyncOp[]>([]);
+  const transactionsRef = useRef<TransactionRecord[]>([]);
+  const bootstrapRef = useRef<BootstrapPayload | null>(null);
+  const authStatusRef = useRef<AuthStatus>(authStatus);
+  const isLoadingInitialRef = useRef(isLoadingInitial);
+  const isRefreshingBackgroundRef = useRef(isRefreshingBackground);
+  const isSyncingHistoryRef = useRef(isSyncingHistory);
+  const lastKnownRevisionRef = useRef<string | null>(null);
+  const revisionSupportedRef = useRef<boolean | null>(null);
+  const lastAutoCheckAtRef = useRef(0);
+  const autoCheckInFlightRef = useRef(false);
+  const reconciledKeysRef = useRef<ReconciledKeyEntry[]>([]);
+  const succeededDeletesSinceReconcileRef = useRef<
+    Array<{ sheetTitle: string; originalRowIndex: number }>
+  >([]);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const inFlightWritesRef = useRef(0);
+  const hasSucceededWriteRef = useRef(false);
+
+  transactionsRef.current = transactions;
+  bootstrapRef.current = bootstrap;
+  authStatusRef.current = authStatus;
+  isLoadingInitialRef.current = isLoadingInitial;
+  isRefreshingBackgroundRef.current = isRefreshingBackground;
+  isSyncingHistoryRef.current = isSyncingHistory;
+
+  const updatePendingOps = useCallback(
+    (updater: (prev: PendingSyncOp[]) => PendingSyncOp[]) => {
+      const next = updater(pendingOpsRef.current);
+      pendingOpsRef.current = next;
+      setPendingOps(next);
+      return next;
+    },
+    [],
+  );
+
+  const showToast = useCallback(
+    (message: string, tone: 'success' | 'error' = 'success') => {
+      const id = Date.now();
+      setToast({ id, message, tone });
+      window.setTimeout(() => {
+        setToast((prev) => (prev?.id === id ? null : prev));
+      }, 4500);
+    },
+    [],
+  );
+
+  const startBackgroundHistoryLoad = useCallback(
+    (initialOffset: number, generation: number) => {
+      let currentOffset = initialOffset;
+      setIsSyncingHistory(true);
+
+      const loadNextChunk = async () => {
+        if (syncGenRef.current !== generation) return;
+        try {
+          const chunk = await loadHistoryChunk(currentOffset, 800);
+          if (syncGenRef.current !== generation) return;
+
+          if (chunk.items.length > 0) {
+            setTransactions((prev) => {
+              const seen = new Set(prev.map((p) => p.id));
+              const appended = chunk.items.filter((item) => !seen.has(item.id));
+              if (appended.length === 0) return prev;
+              const mergedAppended = applyPendingOpsToTransactions(
+                appended,
+                pendingOpsRef.current.filter((op) => op.kind !== 'append'),
+              );
+              return [...prev, ...mergedAppended];
+            });
+          }
+
+          currentOffset += chunk.items.length;
+          if (chunk.hasMore && chunk.items.length > 0) {
+            scheduleIdleStep(() => {
+              void loadNextChunk();
+            });
+          } else {
+            setIsSyncingHistory(false);
+            setHasFullHistory(true);
+          }
+        } catch {
+          if (syncGenRef.current === generation) {
+            setIsSyncingHistory(false);
+          }
+        }
+      };
+
+      scheduleIdleStep(() => {
+        void loadNextChunk();
+      });
+    },
+    [],
+  );
+
+  const fetchSheetData = useCallback(
+    async (
+      forceRefresh = false,
+      overrideScriptUrl?: string,
+      opts?: {
+        silent?: boolean;
+        suppressErrorToast?: boolean;
+        notifyOnExternalUpdate?: boolean;
+      },
+    ) => {
+      const generation = ++syncGenRef.current;
+      const shouldRunSilent = Boolean(opts?.silent || bootstrapRef.current);
+      const prevSnapshotCount =
+        bootstrapRef.current?.totalTransactionsCount ?? null;
+      const prevTopLogStamp =
+        bootstrapRef.current?.logEntries?.[0]?.timestamp ?? '';
+      const prevTopLogSummary =
+        bootstrapRef.current?.logEntries?.[0]?.summary ?? '';
+
+      if (shouldRunSilent) {
+        setIsRefreshingBackground(true);
+      } else {
+        setIsLoadingInitial(true);
+        setIsSyncingHistory(false);
+        setHasFullHistory(false);
+      }
+      setDataError(null);
+
+      try {
+        const effectiveUrl =
+          overrideScriptUrl !== undefined ? overrideScriptUrl : appsScriptUrl;
+        const data = await loadBootstrapData(forceRefresh, effectiveUrl);
+        if (syncGenRef.current !== generation) return;
+
+        if (typeof data.revision === 'string' && data.revision) {
+          lastKnownRevisionRef.current = data.revision;
+          revisionSupportedRef.current = true;
+        }
+
+        let allServerRows = data.initialTransactions;
+        let fullLoadedNow = !data.hasMoreHistory;
+
+        if (shouldRunSilent && data.hasMoreHistory) {
+          const collected = [...data.initialTransactions];
+          let offset = collected.length;
+          let more = true;
+          while (more) {
+            const chunk = await loadHistoryChunk(offset, 1500);
+            if (syncGenRef.current !== generation) return;
+            if (chunk.items.length === 0) break;
+            collected.push(...chunk.items);
+            offset += chunk.items.length;
+            more = chunk.hasMore;
+          }
+          allServerRows = collected;
+          fullLoadedNow = true;
+        }
+
+        const now = Date.now();
+        reconciledKeysRef.current = reconciledKeysRef.current.filter(
+          (entry) => entry.expiresAt > now,
+        );
+        succeededDeletesSinceReconcileRef.current = [];
+
+        const remainingOps = updatePendingOps((prev) =>
+          prev.filter((op) => op.status !== 'reconciled'),
+        );
+        const keyedServerRows = preserveClientKeys(
+          allServerRows,
+          transactionsRef.current,
+          reconciledKeysRef.current,
+        );
+        const mergedRows = applyPendingOpsToTransactions(
+          keyedServerRows,
+          remainingOps,
+        );
+
+        setBootstrap(data);
+        setTransactions(mergedRows);
+        setIsLoadingInitial(false);
+        setIsRefreshingBackground(false);
+
+        if (opts?.notifyOnExternalUpdate && prevSnapshotCount !== null) {
+          const newCount = data.totalTransactionsCount;
+          const newTopLogStamp = data.logEntries?.[0]?.timestamp ?? '';
+          const newTopLogSummary = data.logEntries?.[0]?.summary ?? '';
+          const hasChanged =
+            newCount !== prevSnapshotCount ||
+            newTopLogStamp !== prevTopLogStamp ||
+            newTopLogSummary !== prevTopLogSummary;
+          if (hasChanged) {
+            if (newCount > prevSnapshotCount) {
+              const diff = newCount - prevSnapshotCount;
+              showToast(
+                `${diff} transaksi baru diselaraskan dari Google Sheets.`,
+              );
+            } else {
+              showToast('Data terbaru diselaraskan dari Google Sheets.');
+            }
+          }
+        }
+
+        if (fullLoadedNow) {
+          setIsSyncingHistory(false);
+          setHasFullHistory(true);
+        } else {
+          setHasFullHistory(false);
+          startBackgroundHistoryLoad(data.initialTransactions.length, generation);
+        }
+      } catch (err: unknown) {
+        if (syncGenRef.current !== generation) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat data dari Google Sheets.';
+
+        if (shouldRunSilent) {
+          if (!opts?.suppressErrorToast) {
+            const remainingOps = updatePendingOps((prev) =>
+              prev.filter((op) => op.status !== 'reconciled'),
+            );
+            setTransactions((prev) =>
+              applyPendingOpsToTransactions(
+                prev.map((row) =>
+                  row.syncState
+                    ? {
+                        ...row,
+                        syncState: undefined,
+                        syncError: undefined,
+                        retryKind: undefined,
+                      }
+                    : row,
+                ),
+                remainingOps,
+              ),
+            );
+            showToast(msg, 'error');
+          }
+          setIsRefreshingBackground(false);
+          setIsLoadingInitial(false);
+        } else {
+          setDataError(msg);
+          setIsLoadingInitial(false);
+          setIsRefreshingBackground(false);
+        }
+      }
+    },
+    [appsScriptUrl, showToast, startBackgroundHistoryLoad, updatePendingOps],
+  );
+
+  const checkForExternalUpdates = useCallback(
+    async (minGapMs = 7000) => {
+      if (authStatusRef.current !== 'authenticated') return;
+      if (!bootstrapRef.current) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      if (
+        isLoadingInitialRef.current ||
+        isRefreshingBackgroundRef.current ||
+        isSyncingHistoryRef.current ||
+        autoCheckInFlightRef.current
+      ) {
+        return;
+      }
+      if (
+        inFlightWritesRef.current > 0 ||
+        pendingOpsRef.current.some((op) => op.status === 'syncing')
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastAutoCheckAtRef.current < minGapMs) return;
+      lastAutoCheckAtRef.current = now;
+
+      autoCheckInFlightRef.current = true;
+      try {
+        const activeUrl = appsScriptUrl;
+        if (revisionSupportedRef.current !== false) {
+          const revRes = await fetchSpreadsheetRevision(activeUrl);
+          if (authStatusRef.current !== 'authenticated') return;
+          if (revRes.supported && revRes.revision) {
+            revisionSupportedRef.current = true;
+            if (lastKnownRevisionRef.current === revRes.revision) {
+              return;
+            }
+            await fetchSheetData(true, activeUrl, {
+              silent: true,
+              suppressErrorToast: true,
+              notifyOnExternalUpdate: true,
+            });
+            return;
+          }
+          revisionSupportedRef.current = false;
+        }
+
+        await fetchSheetData(true, activeUrl, {
+          silent: true,
+          suppressErrorToast: true,
+          notifyOnExternalUpdate: true,
+        });
+      } catch {
+        // Silent background check skips transient network errors; expired sessions are still caught via notifySessionExpired.
+      } finally {
+        autoCheckInFlightRef.current = false;
+      }
+    },
+    [appsScriptUrl, fetchSheetData],
+  );
+
+  const lockAppSession = useCallback(
+    (notice: string | null = null) => {
+      syncGenRef.current += 1;
+      clearInMemorySessionToken();
+      pendingOpsRef.current = [];
+      setPendingOps([]);
+      reconciledKeysRef.current = [];
+      succeededDeletesSinceReconcileRef.current = [];
+      hasSucceededWriteRef.current = false;
+      lastKnownRevisionRef.current = null;
+      revisionSupportedRef.current = null;
+      autoCheckInFlightRef.current = false;
+      setAuthStatus('locked');
+      setLoginEnabled(true);
+      setSessionExpiresAt(null);
+      setBootstrap(null);
+      setTransactions([]);
+      setIsSyncingHistory(false);
+      setHasFullHistory(false);
+      setIsLoadingInitial(false);
+      setIsRefreshingBackground(false);
+      setDrawerOpen(false);
+      setEditingRecord(null);
+      setPendingMutation(null);
+      setCategoryModal(null);
+      setIsSettingsUnlocked(false);
+      setActiveView('dashboard');
+      setFilters(INITIAL_FILTERS);
+      setAuthNotice(notice);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setSessionExpiredHandler(() => {
+      lockAppSession(
+        `Sesi Anda telah berakhir (${formatSessionDurationLabel(
+          appearance.sessionDurationMinutes,
+        )}). Silakan masukkan sandi kembali.`,
+      );
+    });
+    return () => setSessionExpiredHandler(null);
+  }, [lockAppSession, appearance.sessionDurationMinutes]);
+
+  useEffect(() => {
+    if (!loginEnabled || authStatus !== 'authenticated' || !sessionExpiresAt) {
+      return;
+    }
+    const remainingMs = sessionExpiresAt - Date.now();
+    if (remainingMs <= 0) {
+      lockAppSession(
+        'Sesi aktif Anda telah habis. Silakan masukkan sandi kembali.',
+      );
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      lockAppSession(
+        'Sesi aktif Anda telah habis. Silakan masukkan sandi kembali.',
+      );
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [loginEnabled, authStatus, sessionExpiresAt, lockAppSession]);
+
+  useEffect(() => {
+    try {
+      const saved = cleanAppsScriptUrl(
+        localStorage.getItem(APPS_SCRIPT_STORAGE_KEY) || '',
+      );
+      if (!saved || !isValidAppsScriptUrl(saved)) {
+        localStorage.setItem(APPS_SCRIPT_STORAGE_KEY, DEFAULT_APPS_SCRIPT_URL);
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const status = await checkSessionStatus(appsScriptUrl);
+        if (cancelled) return;
+        setLoginEnabled(status.loginEnabled);
+        if (status.authenticated) {
+          setAuthStatus('authenticated');
+          setSessionExpiresAt(
+            status.loginEnabled
+              ? status.expiresAt || Date.now() + 3600_000
+              : null,
+          );
+          void fetchSheetData(false);
+        } else {
+          setAuthStatus('locked');
+          setIsLoadingInitial(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setLoginEnabled(true);
+          setAuthStatus('locked');
+          setIsLoadingInitial(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      syncGenRef.current += 1;
+    };
+  }, [appsScriptUrl, fetchSheetData]);
+
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return;
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      void checkForExternalUpdates(2500);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleVisibilityOrFocus);
+
+    const intervalId = window.setInterval(() => {
+      const pollGapMs =
+        revisionSupportedRef.current === false ? 20_000 : 7_500;
+      void checkForExternalUpdates(pollGapMs);
+    }, 8_000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleVisibilityOrFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [authStatus, checkForExternalUpdates]);
+
+  const handleLogin = useCallback(
+    async (password: string, scriptUrl: string) => {
+      const { expiresAt } = await loginWithPassword(
+        password,
+        scriptUrl,
+        appearance.sessionDurationMinutes,
+      );
+      setAuthNotice(null);
+      setLoginEnabled(true);
+      setSessionExpiresAt(expiresAt);
+      setAuthStatus('authenticated');
+      void fetchSheetData(false);
+    },
+    [fetchSheetData, appearance.sessionDurationMinutes],
+  );
+
+  const handleLogout = useCallback(async () => {
+    await logoutSession();
+    lockAppSession('Anda telah keluar. Masukkan sandi untuk masuk kembali.');
+  }, [lockAppSession]);
+
+  const handleChangeAppearance = useCallback((next: AppearanceSettings) => {
+    setAppearance(next);
+    saveAppearanceSettings(next);
+  }, []);
+
+  const canWriteDirectly = Boolean(
+    bootstrap?.serverAppsScriptConfigured || appsScriptUrl.trim(),
+  );
+
+  const getAdjustedRowIndex = useCallback(
+    (sheetTitle: string, rowIndex: number) => {
+      const lower = sheetTitle.toLowerCase();
+      const shift = succeededDeletesSinceReconcileRef.current.filter(
+        (d) =>
+          d.sheetTitle.toLowerCase() === lower && d.originalRowIndex < rowIndex,
+      ).length;
+      return Math.max(2, rowIndex - shift);
+    },
+    [],
+  );
+
+  const enqueueBackgroundWrite = useCallback(
+    (
+      effectiveScriptUrl: string,
+      task: () => Promise<void>,
+      onSucceeded: () => void,
+      onFailed: (msg: string) => void,
+    ) => {
+      inFlightWritesRef.current += 1;
+      writeQueueRef.current = writeQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (authStatusRef.current !== 'authenticated') return;
+          try {
+            await task();
+            if (authStatusRef.current !== 'authenticated') return;
+            hasSucceededWriteRef.current = true;
+            onSucceeded();
+          } catch (err: unknown) {
+            if (authStatusRef.current !== 'authenticated') return;
+            const msg =
+              err instanceof Error
+                ? err.message
+                : 'Gagal menyelaraskan ke Google Sheets.';
+            onFailed(msg);
+          } finally {
+            inFlightWritesRef.current = Math.max(
+              0,
+              inFlightWritesRef.current - 1,
+            );
+            if (
+              inFlightWritesRef.current === 0 &&
+              hasSucceededWriteRef.current &&
+              authStatusRef.current === 'authenticated'
+            ) {
+              hasSucceededWriteRef.current = false;
+              void fetchSheetData(true, effectiveScriptUrl, { silent: true });
+            }
+          }
+        });
+    },
+    [fetchSheetData],
+  );
+
+  const runAppendOp = useCallback(
+    (op: Extract<PendingSyncOp, { kind: 'append' }>, effectiveScriptUrl: string) => {
+      enqueueBackgroundWrite(
+        effectiveScriptUrl,
+        () =>
+          writeViaAppsScript(effectiveScriptUrl, {
+            action: 'append',
+            sheetTitle: op.sheetTitle,
+            drafts: op.drafts,
+            sourceApi: op.sourceApi ?? '',
+          }),
+        () => {
+          const expiresAt = Date.now() + 45_000;
+          const entries: ReconciledKeyEntry[] = op.optimisticRecords.map((rec) => ({
+            signature: buildTransactionSignature(rec),
+            clientKey: rec.clientKey || rec.id,
+            expiresAt,
+          }));
+          reconciledKeysRef.current = [...reconciledKeysRef.current, ...entries];
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId ? { ...item, status: 'reconciled' } : item,
+            ),
+          );
+          showToast(
+            `${op.drafts.length} transaksi tersimpan ke ${op.sheetTitle}.`,
+          );
+        },
+        (msg) => {
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId
+                ? { ...item, status: 'failed', error: msg }
+                : item,
+            ),
+          );
+          setTransactions((prev) =>
+            applyPendingOpsToTransactions(prev, pendingOpsRef.current),
+          );
+          showToast(`Gagal menyimpan ke ${op.sheetTitle}: ${msg}`, 'error');
+        },
+      );
+    },
+    [enqueueBackgroundWrite, showToast, updatePendingOps],
+  );
+
+  const runUpdateOp = useCallback(
+    (op: Extract<PendingSyncOp, { kind: 'update' }>, effectiveScriptUrl: string) => {
+      enqueueBackgroundWrite(
+        effectiveScriptUrl,
+        () => {
+          const adjustedRowIndex = getAdjustedRowIndex(
+            op.originalRecord.sheetTitle,
+            op.originalRecord.rowIndex,
+          );
+          return writeViaAppsScript(effectiveScriptUrl, {
+            action: 'update',
+            sheetTitle: op.originalRecord.sheetTitle,
+            record: { ...op.originalRecord, rowIndex: adjustedRowIndex },
+            updated: op.updatedPayload,
+          });
+        },
+        () => {
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId ? { ...item, status: 'reconciled' } : item,
+            ),
+          );
+          showToast(
+            `Baris ${op.originalRecord.rowIndex} di ${op.originalRecord.sheetTitle} berhasil diperbarui.`,
+          );
+        },
+        (msg) => {
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId
+                ? { ...item, status: 'failed', error: msg }
+                : item,
+            ),
+          );
+          setTransactions((prev) =>
+            applyPendingOpsToTransactions(prev, pendingOpsRef.current),
+          );
+          showToast(`Gagal memperbarui baris: ${msg}`, 'error');
+        },
+      );
+    },
+    [enqueueBackgroundWrite, getAdjustedRowIndex, showToast, updatePendingOps],
+  );
+
+  const runDeleteOp = useCallback(
+    (op: Extract<PendingSyncOp, { kind: 'delete' }>, effectiveScriptUrl: string) => {
+      enqueueBackgroundWrite(
+        effectiveScriptUrl,
+        () => {
+          const adjustedRowIndex = getAdjustedRowIndex(
+            op.record.sheetTitle,
+            op.record.rowIndex,
+          );
+          return writeViaAppsScript(effectiveScriptUrl, {
+            action: 'delete',
+            sheetTitle: op.record.sheetTitle,
+            rowIndex: adjustedRowIndex,
+          });
+        },
+        () => {
+          succeededDeletesSinceReconcileRef.current.push({
+            sheetTitle: op.record.sheetTitle,
+            originalRowIndex: op.record.rowIndex,
+          });
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId ? { ...item, status: 'reconciled' } : item,
+            ),
+          );
+          showToast(
+            `Baris ${op.record.rowIndex} dari ${op.record.sheetTitle} berhasil dihapus.`,
+          );
+        },
+        (msg) => {
+          updatePendingOps((prev) =>
+            prev.map((item) =>
+              item.opId === op.opId
+                ? { ...item, status: 'failed', error: msg }
+                : item,
+            ),
+          );
+          setTransactions((prev) =>
+            applyPendingOpsToTransactions(prev, pendingOpsRef.current),
+          );
+          showToast(`Gagal menghapus baris: ${msg}`, 'error');
+        },
+      );
+    },
+    [enqueueBackgroundWrite, getAdjustedRowIndex, showToast, updatePendingOps],
+  );
+
+  const executeBatchSave = useCallback(
+    async (drafts: DraftTransaction[], overrideScriptUrl?: string) => {
+      if (!bootstrap) return;
+      const effectiveScriptUrl =
+        overrideScriptUrl !== undefined ? overrideScriptUrl : appsScriptUrl;
+
+      const expenseDrafts = drafts.filter((d) => d.type === 'pengeluaran');
+      const incomeDrafts = drafts.filter((d) => d.type === 'pemasukan');
+
+      setDrawerOpen(false);
+      setDeferredDrafts(null);
+      setIsSavingBatch(false);
+
+      const resolveBatchSourceApi = (items: DraftTransaction[]): string => {
+        const models = Array.from(
+          new Set(items.map((d) => (d.aiModel || '').trim()).filter(Boolean)),
+        );
+        return models.join(', ');
+      };
+
+      const batchStamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newOps: Array<Extract<PendingSyncOp, { kind: 'append' }>> = [];
+
+      if (expenseDrafts.length > 0) {
+        const sheetTitle = bootstrap.expenseTabTitle || EXPENSE_SHEET_TITLE;
+        const opId = `exp-${batchStamp}`;
+        newOps.push({
+          opId,
+          kind: 'append',
+          sheetTitle,
+          txType: 'pengeluaran',
+          drafts: expenseDrafts,
+          optimisticRecords: createOptimisticAppendRecords(
+            opId,
+            sheetTitle,
+            expenseDrafts,
+          ),
+          sourceApi: resolveBatchSourceApi(expenseDrafts),
+          status: 'syncing',
+        });
+      }
+
+      if (incomeDrafts.length > 0) {
+        const sheetTitle = bootstrap.incomeTabTitle || INCOME_SHEET_TITLE;
+        const opId = `inc-${batchStamp}`;
+        newOps.push({
+          opId,
+          kind: 'append',
+          sheetTitle,
+          txType: 'pemasukan',
+          drafts: incomeDrafts,
+          optimisticRecords: createOptimisticAppendRecords(
+            opId,
+            sheetTitle,
+            incomeDrafts,
+          ),
+          sourceApi: resolveBatchSourceApi(incomeDrafts),
+          status: 'syncing',
+        });
+      }
+
+      if (newOps.length === 0) return;
+
+      updatePendingOps((prev) => [...prev, ...newOps]);
+      const insertedRecords = newOps.flatMap((op) => op.optimisticRecords);
+      setTransactions((prev) => [...insertedRecords, ...prev]);
+
+      for (const op of newOps) {
+        runAppendOp(op, effectiveScriptUrl);
+      }
+    },
+    [appsScriptUrl, bootstrap, runAppendOp, updatePendingOps],
+  );
+
+  const executePendingMutation = useCallback(
+    async (mutation: PendingMutation, overrideScriptUrl?: string) => {
+      if (!bootstrap) return;
+      const effectiveScriptUrl =
+        overrideScriptUrl !== undefined ? overrideScriptUrl : appsScriptUrl;
+
+      setPendingMutation(null);
+      setEditingRecord(null);
+      setMutationError(null);
+      setIsMutating(false);
+
+      if (mutation.kind === 'delete') {
+        const { record } = mutation;
+        if (record.rowIndex <= 0) return;
+        const opId = `del-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const op: Extract<PendingSyncOp, { kind: 'delete' }> = {
+          opId,
+          kind: 'delete',
+          recordId: record.id,
+          record: {
+            ...record,
+            syncState: undefined,
+            syncError: undefined,
+            retryKind: undefined,
+          },
+          status: 'syncing',
+        };
+        updatePendingOps((prev) => [
+          ...prev.filter((item) => !('recordId' in item && item.recordId === record.id)),
+          op,
+        ]);
+        setTransactions((prev) => prev.filter((r) => r.id !== record.id));
+        runDeleteOp(op, effectiveScriptUrl);
+      } else {
+        const { record, updated } = mutation;
+        if (record.rowIndex <= 0) return;
+        const existingOp = pendingOpsRef.current.find(
+          (item): item is Extract<PendingSyncOp, { kind: 'update' }> =>
+            item.kind === 'update' && item.recordId === record.id,
+        );
+        const baseOriginal = existingOp ? existingOp.originalRecord : record;
+        const opId = `upd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const updatedRecord: TransactionRecord = {
+          ...record,
+          date: updated.date,
+          rawDate: updated.date,
+          category: record.type === 'pemasukan' ? '' : updated.category,
+          amount: updated.amount,
+          description: updated.description,
+          syncState: 'syncing',
+          syncError: undefined,
+          retryKind: 'update',
+        };
+        const op: Extract<PendingSyncOp, { kind: 'update' }> = {
+          opId,
+          kind: 'update',
+          recordId: record.id,
+          originalRecord: {
+            ...baseOriginal,
+            syncState: undefined,
+            syncError: undefined,
+            retryKind: undefined,
+          },
+          updatedRecord,
+          updatedPayload: updated,
+          status: 'syncing',
+        };
+        updatePendingOps((prev) => [
+          ...prev.filter((item) => !('recordId' in item && item.recordId === record.id)),
+          op,
+        ]);
+        setTransactions((prev) =>
+          applyPendingOpsToTransactions(prev, pendingOpsRef.current),
+        );
+        runUpdateOp(op, effectiveScriptUrl);
+      }
+    },
+    [appsScriptUrl, bootstrap, runDeleteOp, runUpdateOp, updatePendingOps],
+  );
+
+  const handleRetrySync = useCallback(
+    (record: TransactionRecord) => {
+      const targetOp = pendingOpsRef.current.find((op) => {
+        if (op.kind === 'append') {
+          return op.optimisticRecords.some((r) => r.id === record.id);
+        }
+        return op.recordId === record.id;
+      });
+      if (!targetOp || targetOp.status !== 'failed') return;
+
+      const resetOp: PendingSyncOp = {
+        ...targetOp,
+        status: 'syncing',
+        error: undefined,
+      };
+      updatePendingOps((prev) =>
+        prev.map((item) => (item.opId === targetOp.opId ? resetOp : item)),
+      );
+      setTransactions((prev) =>
+        applyPendingOpsToTransactions(prev, pendingOpsRef.current),
+      );
+
+      if (resetOp.kind === 'append') {
+        runAppendOp(resetOp, appsScriptUrl);
+      } else if (resetOp.kind === 'update') {
+        runUpdateOp(resetOp, appsScriptUrl);
+      } else {
+        runDeleteOp(resetOp, appsScriptUrl);
+      }
+    },
+    [appsScriptUrl, runAppendOp, runDeleteOp, runUpdateOp, updatePendingOps],
+  );
+
+  const handleDismissFailedSync = useCallback(
+    (record: TransactionRecord) => {
+      const targetOp = pendingOpsRef.current.find((op) => {
+        if (op.kind === 'append') {
+          return op.optimisticRecords.some((r) => r.id === record.id);
+        }
+        return op.recordId === record.id;
+      });
+
+      if (!targetOp) {
+        setTransactions((prev) =>
+          prev.map((r) =>
+            r.id === record.id
+              ? {
+                  ...r,
+                  syncState: undefined,
+                  syncError: undefined,
+                  retryKind: undefined,
+                }
+              : r,
+          ),
+        );
+        return;
+      }
+
+      updatePendingOps((prev) =>
+        prev.filter((item) => item.opId !== targetOp.opId),
+      );
+
+      if (targetOp.kind === 'append') {
+        const dropIds = new Set(targetOp.optimisticRecords.map((r) => r.id));
+        setTransactions((prev) => prev.filter((r) => !dropIds.has(r.id)));
+      } else if (targetOp.kind === 'update') {
+        setTransactions((prev) =>
+          prev.map((r) =>
+            r.id === targetOp.recordId
+              ? {
+                  ...targetOp.originalRecord,
+                  clientKey: r.clientKey || targetOp.originalRecord.clientKey,
+                  syncState: undefined,
+                  syncError: undefined,
+                  retryKind: undefined,
+                }
+              : r,
+          ),
+        );
+      } else {
+        setTransactions((prev) =>
+          prev.map((r) =>
+            r.id === targetOp.recordId
+              ? {
+                  ...r,
+                  syncState: undefined,
+                  syncError: undefined,
+                  retryKind: undefined,
+                }
+              : r,
+          ),
+        );
+      }
+    },
+    [updatePendingOps],
+  );
+
+  const handleSaveBatch = async (drafts: DraftTransaction[]) => {
+    if (!canWriteDirectly) {
+      setDeferredDrafts(drafts);
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      return;
+    }
+    await executeBatchSave(drafts);
+  };
+
+  const handleConfirmMutation = async () => {
+    if (!pendingMutation) return;
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      return;
+    }
+    await executePendingMutation(pendingMutation);
+  };
+
+  const handleSaveCategory = async (payload: {
+    mode: 'add' | 'update';
+    rowIndex?: number;
+    oldName?: string;
+    oldGuide?: string;
+    name: string;
+    guide: string;
+    syncExpenseRows: boolean;
+    iconKey: CategoryIconKey | null;
+    iconChanged: boolean;
+  }) => {
+    const isIconOnlyEdit =
+      payload.mode === 'update' &&
+      payload.name === (payload.oldName || '') &&
+      payload.guide === (payload.oldGuide || '').trim();
+
+    if (isIconOnlyEdit) {
+      if (!payload.iconChanged) {
+        setCategoryModal(null);
+        return;
+      }
+      setCategoryIconOverride(payload.name, payload.iconKey, payload.oldName);
+      if (canWriteDirectly) {
+        const iconSync = await saveCategoryIconInSheet(appsScriptUrl, {
+          name: payload.name,
+          iconKey: payload.iconKey,
+        });
+        if (iconSync.syncedToServer) {
+          void fetchSheetData(true, undefined, { silent: true });
+        }
+      }
+      setCategoryModal(null);
+      showToast(`Icon kategori "${payload.name}" berhasil diperbarui.`);
+      return;
+    }
+
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+
+    const sheetTitle = bootstrapRef.current?.categoryTabTitle || 'KATEGORI';
+    const result = await saveCategoryInSheet(appsScriptUrl, {
+      ...payload,
+      sheetTitle,
+    });
+
+    setCategoryIconOverride(payload.name, payload.iconKey, payload.oldName);
+
+    setBootstrap((prev) => {
+      if (!prev) return prev;
+      let nextRules: CategoryRule[];
+      if (payload.mode === 'add') {
+        const exists = prev.categories.rules.some(
+          (r) => r.name.trim().toLowerCase() === payload.name.toLowerCase(),
+        );
+        nextRules = exists
+          ? prev.categories.rules
+          : [
+              ...prev.categories.rules,
+              {
+                name: payload.name,
+                guide: payload.guide,
+                rowIndex: result.rowIndex,
+              },
+            ];
+      } else {
+        const targetLower = (payload.oldName || payload.name).toLowerCase();
+        nextRules = prev.categories.rules.map((rule) => {
+          const matchesRow =
+            typeof payload.rowIndex === 'number' &&
+            rule.rowIndex === payload.rowIndex;
+          const matchesName = rule.name.trim().toLowerCase() === targetLower;
+          if (!matchesRow && !matchesName) return rule;
+          return {
+            ...rule,
+            name: payload.name,
+            guide: payload.guide,
+            rowIndex: result.rowIndex ?? rule.rowIndex,
+          };
+        });
+      }
+
+      return {
+        ...prev,
+        categories: {
+          ...prev.categories,
+          rules: nextRules,
+          categories: nextRules.map((r) => r.name),
+        },
+      };
+    });
+
+    if (
+      payload.mode === 'update' &&
+      payload.syncExpenseRows &&
+      payload.oldName &&
+      payload.oldName !== payload.name
+    ) {
+      const oldLower = payload.oldName.trim().toLowerCase();
+      setTransactions((prev) =>
+        prev.map((tx) =>
+          tx.type === 'pengeluaran' &&
+          tx.category.trim().toLowerCase() === oldLower
+            ? { ...tx, category: payload.name }
+            : tx,
+        ),
+      );
+      setFilters((prev) =>
+        prev.category.trim().toLowerCase() === oldLower
+          ? { ...prev, category: payload.name }
+          : prev,
+      );
+    }
+
+    setCategoryModal(null);
+
+    if (payload.mode === 'add') {
+      showToast(`Kategori "${payload.name}" berhasil ditambahkan.`);
+    } else if (
+      typeof result.updatedTransactionsCount === 'number' &&
+      result.updatedTransactionsCount > 0
+    ) {
+      showToast(
+        `Kategori "${payload.name}" diperbarui (${result.updatedTransactionsCount} transaksi disesuaikan).`,
+      );
+    } else {
+      showToast(`Kategori "${payload.name}" berhasil diperbarui.`);
+    }
+
+    void fetchSheetData(true, undefined, { silent: true });
+  };
+
+  const handleRestoreFromLog = async (entry: DataLogEntry) => {
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+    const res = await restoreFromLogEntry(appsScriptUrl, {
+      actionType: entry.action,
+      sheetTarget: entry.sheetTarget,
+      rowTarget: entry.rowTarget,
+      previousData: entry.previousData,
+      newData: entry.newData,
+    });
+    showToast(res.message);
+    await fetchSheetData(true, undefined, { silent: true });
+  };
+
+  const handleSaveAppsScriptUrl = async (newUrl: string) => {
+    try {
+      localStorage.setItem(APPS_SCRIPT_STORAGE_KEY, newUrl);
+    } catch {
+      // ignore storage failure
+    }
+    clearSheetCache();
+    lastKnownRevisionRef.current = null;
+    revisionSupportedRef.current = null;
+    lastAutoCheckAtRef.current = 0;
+    setAppsScriptUrl(newUrl);
+    setWriteSetupOpen(false);
+    setWriteSetupError(null);
+
+    if (authStatus !== 'authenticated') {
+      showToast('URL Apps Script disimpan. Silakan masukkan sandi Anda.');
+      return;
+    }
+
+    showToast('URL Apps Script berhasil diperbarui.');
+
+    if (deferredDrafts) {
+      await executeBatchSave(deferredDrafts, newUrl);
+    } else if (pendingMutation) {
+      await executePendingMutation(pendingMutation, newUrl);
+    } else {
+      await fetchSheetData(true, newUrl, { silent: Boolean(bootstrapRef.current) });
+    }
+  };
+
+  const periodRange = useMemo(() => {
+    if (filters.period === 'this-month') return getMonthBounds(0);
+    if (filters.period === 'last-month') return getMonthBounds(-1);
+    if (filters.period === 'last-3-months') {
+      const threeBack = getMonthBounds(-2);
+      return { start: threeBack.start, end: getTodayISO() };
+    }
+    if (filters.period === 'this-year') {
+      const y = new Date().getFullYear();
+      return { start: `${y}-01-01`, end: `${y}-12-31` };
+    }
+    if (filters.period === 'custom') {
+      return { start: filters.customStart, end: filters.customEnd };
+    }
+    return { start: '', end: '' };
+  }, [filters.period, filters.customStart, filters.customEnd]);
+
+  const filteredTransactions = useMemo(() => {
+    const searchLower = filters.search.trim().toLowerCase();
+
+    const effectiveType: 'all' | TransactionType =
+      activeView === 'pengeluaran'
+        ? 'pengeluaran'
+        : activeView === 'pemasukan'
+          ? 'pemasukan'
+          : filters.type;
+
+    const list = transactions.filter((tx) => {
+      if (effectiveType !== 'all' && tx.type !== effectiveType) return false;
+      if (filters.category !== 'all' && tx.category !== filters.category) {
+        return false;
+      }
+
+      if (periodRange.start && (!tx.date || tx.date < periodRange.start)) {
+        return false;
+      }
+      if (periodRange.end && (!tx.date || tx.date > periodRange.end)) {
+        return false;
+      }
+
+      if (searchLower) {
+        const hay = `${tx.category} ${tx.description} ${tx.rawDate} ${tx.date}`.toLowerCase();
+        if (!hay.includes(searchLower)) return false;
+      }
+
+      return true;
+    });
+
+    return [...list].sort((a, b) => {
+      const dir = filters.sortDir === 'asc' ? 1 : -1;
+      if (filters.sortField === 'amount') {
+        return (a.amount - b.amount) * dir;
+      }
+      if (filters.sortField === 'category') {
+        return a.category.localeCompare(b.category) * dir;
+      }
+      const dateCmp = (a.date || '').localeCompare(b.date || '');
+      if (dateCmp !== 0) return dateCmp * dir;
+      const aIdx = a.rowIndex > 0 ? a.rowIndex : Number.MAX_SAFE_INTEGER;
+      const bIdx = b.rowIndex > 0 ? b.rowIndex : Number.MAX_SAFE_INTEGER;
+      return (aIdx - bIdx) * dir;
+    });
+  }, [transactions, filters, activeView, periodRange]);
+
+  const hasActiveFilters =
+    filters.period !== 'all' ||
+    filters.type !== 'all' ||
+    filters.category !== 'all' ||
+    filters.search.trim() !== '';
+
+  const hasSecondaryFilters =
+    filters.type !== 'all' || filters.category !== 'all';
+
+  const hasNonDefaultFilters =
+    filters.period !== INITIAL_FILTERS.period ||
+    filters.type !== INITIAL_FILTERS.type ||
+    filters.category !== INITIAL_FILTERS.category ||
+    filters.search.trim() !== '';
+
+  const liveOverallSummary = useMemo(() => {
+    if (!bootstrap) return null;
+    if (hasFullHistory) {
+      return computeOverallSummary(transactions);
+    }
+    if (pendingOps.length > 0) {
+      return applyPendingOpsToSummary(bootstrap.overallSummary, pendingOps);
+    }
+    return bootstrap.overallSummary;
+  }, [bootstrap, hasFullHistory, transactions, pendingOps]);
+
+  const useOverallForSummary =
+    activeView === 'dashboard' &&
+    !hasActiveFilters &&
+    Boolean(liveOverallSummary);
+
+  const summaryMetrics = useMemo(() => {
+    if (useOverallForSummary && liveOverallSummary) {
+      return liveOverallSummary;
+    }
+
+    let totalIncome = 0;
+    let totalExpense = 0;
+    let incomeCount = 0;
+    let expenseCount = 0;
+
+    for (const tx of filteredTransactions) {
+      if (tx.type === 'pemasukan') {
+        totalIncome += tx.amount;
+        incomeCount += 1;
+      } else {
+        totalExpense += tx.amount;
+        expenseCount += 1;
+      }
+    }
+
+    const netBalance = totalIncome - totalExpense;
+    const expenseRatio =
+      totalIncome > 0 ? Math.min(999, (totalExpense / totalIncome) * 100) : 0;
+
+    return {
+      totalIncome,
+      totalExpense,
+      netBalance,
+      incomeCount,
+      expenseCount,
+      totalCount: filteredTransactions.length,
+      expenseRatio,
+    };
+  }, [useOverallForSummary, liveOverallSummary, filteredTransactions]);
+
+  const filterResetKey = `${activeView}|${filters.period}|${filters.customStart}|${filters.customEnd}|${filters.type}|${filters.category}|${filters.search}`;
+
+  const handleToggleSort = (field: 'date' | 'amount' | 'category') => {
+    setFilters((prev) => {
+      if (prev.sortField === field) {
+        return {
+          ...prev,
+          sortDir: prev.sortDir === 'desc' ? 'asc' : 'desc',
+        };
+      }
+      return {
+        ...prev,
+        sortField: field,
+        sortDir: field === 'category' ? 'asc' : 'desc',
+      };
+    });
+  };
+
+  const navItems: {
+    id: NavView;
+    label: string;
+    shortLabel: string;
+    icon: React.ReactNode;
+  }[] = [
+    {
+      id: 'dashboard',
+      label: 'Ringkasan Dashboard',
+      shortLabel: 'Ringkasan',
+      icon: <LayoutDashboard className="w-5 h-5 lg:w-4 lg:h-4" />,
+    },
+    {
+      id: 'pengeluaran',
+      label: 'Pengeluaran',
+      shortLabel: 'Keluar',
+      icon: <ArrowUpRight className="w-5 h-5 lg:w-4 lg:h-4" />,
+    },
+    {
+      id: 'pemasukan',
+      label: 'Pemasukan',
+      shortLabel: 'Masuk',
+      icon: <ArrowDownLeft className="w-5 h-5 lg:w-4 lg:h-4" />,
+    },
+    {
+      id: 'struktur',
+      label: 'Pengaturan',
+      shortLabel: 'Pengaturan',
+      icon: <Settings className="w-5 h-5 lg:w-4 lg:h-4" />,
+    },
+  ];
+
+  const pageTitleMap: Record<NavView, string> = {
+    dashboard: 'Ringkasan Keuangan',
+    pengeluaran: 'Catatan Pengeluaran',
+    pemasukan: 'Catatan Pemasukan',
+    struktur: 'Pengaturan',
+  };
+
+  const handleSelectView = (nextView: NavView) => {
+    if (
+      activeView === 'struktur' &&
+      nextView !== 'struktur' &&
+      appearance.lockSettingsOnLeave
+    ) {
+      setIsSettingsUnlocked(false);
+    }
+    setActiveView(nextView);
+  };
+
+  const defaultDrawerType: TransactionType =
+    activeView === 'pemasukan' ? 'pemasukan' : 'pengeluaran';
+
+  const writeStatusLabel = appsScriptUrl.trim()
+    ? 'Apps Script Web Aktif'
+    : 'Atur URL Apps Script saat simpan';
+
+  const totalRowsInSheet = hasFullHistory
+    ? transactions.length
+    : (bootstrap?.totalTransactionsCount ?? transactions.length);
+
+  const sessionExpiryLabel = useMemo(() => {
+    if (!loginEnabled) {
+      return 'Login nonaktif · Akses langsung';
+    }
+    if (!sessionExpiresAt) {
+      return `Sesi aktif ${formatSessionDurationLabel(
+        appearance.sessionDurationMinutes,
+      )}`;
+    }
+    const d = new Date(sessionExpiresAt);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    return `Sesi aktif s.d. ${hh}:${mm}`;
+  }, [loginEnabled, sessionExpiresAt, appearance.sessionDurationMinutes]);
+
+  const accent = ACCENT_THEMES[appearance.accentKey];
+  const surface = SURFACE_THEMES[appearance.surfaceKey];
+  const isCompact = appearance.density === 'compact';
+
+  if (authStatus === 'checking') {
+    return (
+      <div className={`min-h-screen ${surface.pageBgClass} flex items-center justify-center px-4`}>
+        <div className={`${surface.cardBgClass} border rounded-2xl px-6 py-5 flex items-center gap-3 text-sm text-slate-600 shadow-xs`}>
+          <BrandAvatar
+            brandIcon={appearance.brandIcon}
+            accentBgClass={accent.swatchClass}
+            sizeClass="w-8 h-8"
+          />
+          <span>Memeriksa sesi masuk...</span>
+        </div>
+      </div>
+    );
+  }
+
+  const toastBanner = toast ? (
+    <div
+      role="status"
+      className={`fixed bottom-18 lg:bottom-5 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 px-4 py-3 rounded-2xl border shadow-lg text-sm font-medium flex items-center justify-between gap-3 ${
+        toast.tone === 'error'
+          ? 'bg-red-50 border-red-200 text-red-900'
+          : 'bg-slate-900 border-slate-800 text-white'
+      }`}
+    >
+      <span className="break-words">{toast.message}</span>
+      <button
+        type="button"
+        onClick={() => setToast(null)}
+        aria-label="Tutup notifikasi"
+        className="min-h-[36px] min-w-[36px] flex items-center justify-center opacity-80 hover:opacity-100 shrink-0"
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  ) : null;
+
+  if (authStatus === 'locked') {
+    return (
+      <>
+        <LoginGate
+          appsScriptUrl={appsScriptUrl}
+          appearance={appearance}
+          onLogin={handleLogin}
+          externalNotice={authNotice}
+        />
+        {toastBanner}
+      </>
+    );
+  }
+
+  return (
+    <div className={`min-h-screen ${surface.pageBgClass} text-[#0F172A] flex overflow-x-hidden w-full`}>
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex w-60 shrink-0 flex-col bg-white border-r border-slate-200 sticky top-0 h-screen">
+        <div className="px-5 py-5 border-b border-slate-200 flex items-center gap-2.5">
+          <BrandAvatar
+            brandIcon={appearance.brandIcon}
+            accentBgClass={accent.swatchClass}
+            sizeClass="w-8 h-8"
+          />
+          <span className="font-display text-base font-bold tracking-tight text-slate-900 truncate">
+            {appearance.appName}
+          </span>
+        </div>
+
+        <nav className="flex-1 px-3 py-4 space-y-1">
+          {navItems.map((item) => {
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectView(item.id)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+                  isActive
+                    ? 'bg-slate-100 text-slate-900 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <span className={isActive ? accent.textClass : 'text-slate-400'}>
+                  {item.icon}
+                </span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 space-y-2.5">
+          <div className="text-xs text-slate-500">
+            <div className="font-semibold text-slate-800">
+              {sessionExpiryLabel}
+            </div>
+            <div className="truncate mt-0.5">{writeStatusLabel}</div>
+          </div>
+
+          {loginEnabled && (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Kunci / Keluar</span>
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col pb-24 lg:pb-8">
+        {/* Compact Mobile Top Bar + Desktop Top Bar */}
+        <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-13 lg:h-16 flex items-center justify-between gap-3 sticky top-0 z-30">
+          <div className="min-w-0 flex items-center gap-2.5">
+            <div className="lg:hidden">
+              <BrandAvatar
+                brandIcon={appearance.brandIcon}
+                accentBgClass={accent.swatchClass}
+                sizeClass="w-8 h-8"
+              />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base lg:text-lg font-bold text-slate-900 truncate">
+                {activeView === 'dashboard'
+                  ? appearance.appName
+                  : pageTitleMap[activeView]}
+              </h1>
+              {bootstrap && (
+                <p className="text-xs text-slate-500 truncate hidden lg:block">
+                  {bootstrap.spreadsheetTitle} · {totalRowsInSheet} transaksi tercatat
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                void fetchSheetData(true, undefined, {
+                  silent: Boolean(bootstrap),
+                })
+              }
+              disabled={isLoadingInitial || isRefreshingBackground}
+              aria-label="Muat ulang data spreadsheet"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`w-4 h-4 ${
+                  isLoadingInitial || isRefreshingBackground ? 'animate-spin' : ''
+                }`}
+              />
+              <span className="hidden sm:inline">Muat Ulang</span>
+            </button>
+
+            {loginEnabled && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                aria-label="Kunci dan keluar sesi"
+                className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onMouseEnter={() => warmAiBackend(appsScriptUrl)}
+              onFocus={() => warmAiBackend(appsScriptUrl)}
+              onClick={() => setDrawerOpen(true)}
+              disabled={!bootstrap}
+              className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}
+            >
+              <Plus className="w-4 h-4" />
+              <span>Catat Transaksi</span>
+            </button>
+          </div>
+        </header>
+
+        <main
+          className={`flex-1 px-4 sm:px-6 lg:px-8 max-w-[1320px] w-full mx-auto ${
+            isCompact ? 'py-3 sm:py-4 space-y-3 sm:space-y-4' : 'py-4 sm:py-6 space-y-4 sm:space-y-6'
+          }`}
+        >
+          {/* Background Sync Progress Notice (non-blocking) */}
+          {isSyncingHistory && (
+            <div className={`text-xs text-slate-600 ${surface.cardBgClass} border rounded-xl px-4 py-2.5 flex items-center justify-between gap-3`}>
+              <span className="truncate">
+                Menyelaraskan riwayat lama di background ({transactions.length} /{' '}
+                {totalRowsInSheet} baris)
+              </span>
+              <span className={`font-mono tabular-nums font-semibold ${accent.textClass} shrink-0`}>
+                {totalRowsInSheet > 0
+                  ? `${Math.min(
+                      99,
+                      Math.round((transactions.length / totalRowsInSheet) * 100),
+                    )}%`
+                  : '...'}
+              </span>
+            </div>
+          )}
+
+          {dataError && (
+            <div
+              role="alert"
+              className="bg-red-50 border border-red-200 rounded-2xl px-4 py-3.5 text-sm text-red-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <span className="leading-relaxed">{dataError}</span>
+              <button
+                type="button"
+                onClick={() => void fetchSheetData(true)}
+                className="px-4 py-2 min-h-[44px] text-xs font-semibold bg-white border border-red-200 rounded-xl hover:bg-red-100 transition-colors shrink-0"
+              >
+                Coba Lagi
+              </button>
+            </div>
+          )}
+
+          {activeView === 'struktur' ? (
+            <SettingsView
+              bootstrap={bootstrap}
+              isUnlocked={isSettingsUnlocked}
+              onUnlock={() => setIsSettingsUnlocked(true)}
+              onLock={() => {
+                setIsSettingsUnlocked(false);
+                showToast('Pengaturan dikunci.');
+              }}
+              writeStatusLabel={writeStatusLabel}
+              appsScriptUrl={appsScriptUrl}
+              settings={appearance}
+              loginEnabled={loginEnabled}
+              sessionExpiresAt={sessionExpiresAt}
+              onChangeAppearance={handleChangeAppearance}
+              onAuthModeChanged={(enabled, expiresAt) => {
+                setLoginEnabled(enabled);
+                setSessionExpiresAt(expiresAt);
+                showToast(
+                  enabled
+                    ? 'Fitur login sandi telah diaktifkan kembali.'
+                    : 'Fitur login dinonaktifkan. Dashboard kini dapat dibuka langsung tanpa sandi.',
+                );
+                void fetchSheetData(true, undefined, { silent: true });
+              }}
+              onPasswordChanged={(expiresAt) => {
+                setSessionExpiresAt(expiresAt);
+                showToast('Sandi masuk berhasil diperbarui.');
+                void fetchSheetData(true, undefined, { silent: true });
+              }}
+              onSessionDurationUpdated={(minutes, expiresAt) => {
+                setSessionExpiresAt(expiresAt);
+                showToast(
+                  `Waktu sesi logout diatur ke ${formatSessionDurationLabel(minutes)}.`,
+                );
+                void fetchSheetData(true, undefined, { silent: true });
+              }}
+              onSettingsPasswordSaved={(message) => {
+                showToast(message);
+              }}
+              onOpenWriteSetup={() => {
+                setWriteSetupError(null);
+                setWriteSetupOpen(true);
+              }}
+              onAddCategory={() =>
+                setCategoryModal({ mode: 'add', rule: null })
+              }
+              onEditCategory={(rule) =>
+                setCategoryModal({ mode: 'edit', rule })
+              }
+              onRestoreLog={handleRestoreFromLog}
+            />
+          ) : (
+            <>
+              {/* Search & Filter Panel (Zero horizontal overflow on 360px phones) */}
+              <section className={`${surface.cardBgClass} border rounded-2xl p-3.5 sm:p-4 space-y-2.5 sm:space-y-3`}>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={filters.search}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          search: e.target.value,
+                        }))
+                      }
+                      placeholder="Cari keterangan atau kategori..."
+                      className="w-full rounded-xl border border-slate-300 bg-white pl-10 pr-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 lg:hidden">
+                    <select
+                      aria-label="Filter periode"
+                      value={filters.period}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          period: e.target.value as PeriodPreset,
+                        }))
+                      }
+                      className="flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                    >
+                      <option value="this-month">Bulan Ini</option>
+                      <option value="last-month">Bulan Lalu</option>
+                      <option value="last-3-months">3 Bulan Terakhir</option>
+                      <option value="this-year">Tahun Ini</option>
+                      <option value="all">Semua Periode</option>
+                      <option value="custom">Rentang Tanggal Kustom</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => setMobileFilterExpanded((v) => !v)}
+                      aria-expanded={mobileFilterExpanded}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[44px] rounded-xl border text-xs font-semibold shrink-0 transition-colors ${
+                        mobileFilterExpanded || hasSecondaryFilters
+                          ? 'bg-blue-50 border-blue-200 text-[#1E3A8A]'
+                          : 'bg-white border-slate-300 text-slate-700'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-4 h-4" />
+                      <span>Filter</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  className={`${
+                    mobileFilterExpanded ? 'grid' : 'hidden lg:grid'
+                  } grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5`}
+                >
+                  <select
+                    aria-label="Filter periode desktop"
+                    value={filters.period}
+                    onChange={(e) =>
+                      setFilters((prev) => ({
+                        ...prev,
+                        period: e.target.value as PeriodPreset,
+                      }))
+                    }
+                    className="hidden lg:block w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                  >
+                    <option value="this-month">Bulan Ini</option>
+                    <option value="last-month">Bulan Lalu</option>
+                    <option value="last-3-months">3 Bulan Terakhir</option>
+                    <option value="this-year">Tahun Ini</option>
+                    <option value="all">Semua Periode</option>
+                    <option value="custom">Rentang Tanggal Kustom</option>
+                  </select>
+
+                  {activeView === 'dashboard' && (
+                    <select
+                      aria-label="Filter jenis transaksi"
+                      value={filters.type}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          type: e.target.value as 'all' | TransactionType,
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                    >
+                      <option value="all">Semua Jenis</option>
+                      <option value="pengeluaran">Pengeluaran</option>
+                      <option value="pemasukan">Pemasukan</option>
+                    </select>
+                  )}
+
+                  {activeView !== 'pemasukan' && (
+                    <select
+                      aria-label="Filter kategori"
+                      value={filters.category}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          category: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                    >
+                      <option value="all">Semua Kategori (Kolom A)</option>
+                      {(bootstrap?.categories.categories || []).map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {hasNonDefaultFilters && (
+                    <button
+                      type="button"
+                      onClick={() => setFilters(INITIAL_FILTERS)}
+                      className="w-full px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+                    >
+                      Reset Filter
+                    </button>
+                  )}
+                </div>
+
+                {filters.period === 'custom' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="date"
+                      aria-label="Tanggal mulai"
+                      value={filters.customStart}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          customStart: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                    />
+                    <input
+                      type="date"
+                      aria-label="Tanggal selesai"
+                      value={filters.customEnd}
+                      onChange={(e) =>
+                        setFilters((prev) => ({
+                          ...prev,
+                          customEnd: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                    />
+                  </div>
+                )}
+              </section>
+
+              {/* 4 KPI Summary Cards: 2 boxes per row (2x2 grid) */}
+              {appearance.showKpiCards && (
+                <section className="grid grid-cols-2 gap-2.5 sm:gap-4">
+                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                      <span className="leading-snug min-w-0">Total Pemasukan</span>
+                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-emerald-50 border border-emerald-100 flex items-center justify-center shrink-0">
+                        <ArrowDownLeft className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-600" />
+                      </span>
+                    </div>
+                    {isLoadingInitial ? (
+                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                    ) : (
+                      <>
+                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-emerald-700 break-words">
+                          {formatIDR(summaryMetrics.totalIncome)}
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                          {summaryMetrics.incomeCount} transaksi masuk
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                      <span className="leading-snug min-w-0">Total Pengeluaran</span>
+                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-red-50 border border-red-100 flex items-center justify-center shrink-0">
+                        <ArrowUpRight className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-red-600" />
+                      </span>
+                    </div>
+                    {isLoadingInitial ? (
+                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                    ) : (
+                      <>
+                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-red-700 break-words">
+                          {formatIDR(summaryMetrics.totalExpense)}
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                          {summaryMetrics.expenseCount} transaksi keluar
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                      <span className="leading-snug min-w-0">Selisih Saldo Bersih</span>
+                      <span className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg border flex items-center justify-center shrink-0 ${accent.softBadgeClass}`}>
+                        <Wallet className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${accent.textClass}`} />
+                      </span>
+                    </div>
+                    {isLoadingInitial ? (
+                      <div className="h-5 sm:h-7 w-24 sm:w-36 bg-slate-100 rounded animate-pulse" />
+                    ) : (
+                      <>
+                        <div
+                          className={`font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight break-words ${
+                            summaryMetrics.netBalance >= 0
+                              ? 'text-slate-900'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {formatIDR(summaryMetrics.netBalance)}
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1">
+                          {summaryMetrics.netBalance >= 0
+                            ? 'Surplus kas bersih'
+                            : 'Defisit kas bersih'}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className={`min-w-0 ${surface.cardBgClass} border rounded-2xl ${isCompact ? 'p-2.5 sm:p-4' : 'p-3 sm:p-5'}`}>
+                    <div className="flex items-center justify-between gap-1.5 text-[11px] sm:text-xs font-medium text-slate-500 mb-1.5">
+                      <span className="leading-snug min-w-0">Rasio Keluar / Masuk</span>
+                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                        <Percent className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-600" />
+                      </span>
+                    </div>
+                    {isLoadingInitial ? (
+                      <div className="h-5 sm:h-7 w-20 sm:w-28 bg-slate-100 rounded animate-pulse" />
+                    ) : (
+                      <>
+                        <div className="font-mono tabular-nums text-[13px] min-[390px]:text-[15px] sm:text-2xl font-bold tracking-tight text-slate-900">
+                          {summaryMetrics.totalIncome > 0
+                            ? `${summaryMetrics.expenseRatio.toFixed(1)}%`
+                            : '—'}
+                        </div>
+                        <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
+                          {summaryMetrics.totalCount} total catatan
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* Charts on Dashboard view */}
+              {activeView === 'dashboard' && appearance.showCharts && (
+                <DashboardCharts
+                  transactions={filteredTransactions}
+                  overallSummary={liveOverallSummary}
+                  useOverallSummary={useOverallForSummary}
+                  isLoading={isLoadingInitial}
+                  selectedCategory={filters.category}
+                  accentBarClass={accent.barClass}
+                  cardBgClass={surface.cardBgClass}
+                  onSelectCategory={(category) => {
+                    setFilters((prev) => ({
+                      ...prev,
+                      type: prev.category === category ? 'all' : 'pengeluaran',
+                      category: prev.category === category ? 'all' : category,
+                    }));
+                  }}
+                />
+              )}
+
+              {/* Ledger (Stacked Cards on Mobile, Table on Desktop) */}
+              <TransactionTable
+                transactions={filteredTransactions}
+                totalAvailableCount={totalRowsInSheet}
+                isSyncingHistory={isSyncingHistory}
+                isLoading={isLoadingInitial}
+                sortField={filters.sortField}
+                sortDir={filters.sortDir}
+                filterResetKey={filterResetKey}
+                onToggleSort={handleToggleSort}
+                onEdit={(record) => setEditingRecord(record)}
+                onDelete={(record) => {
+                  setMutationError(null);
+                  setPendingMutation({ kind: 'delete', record });
+                }}
+                onRetrySync={handleRetrySync}
+                onDismissFailedSync={handleDismissFailedSync}
+                onAddNew={() => setDrawerOpen(true)}
+                onResetFilters={() =>
+                  setFilters({ ...INITIAL_FILTERS, period: 'all' })
+                }
+                hasActiveFilters={hasActiveFilters}
+              />
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Fixed Mobile Bottom Navigation + Thumb-Reach "+ Catat" CTA (<= 56px height) */}
+      <nav
+        aria-label="Navigasi utama mobile"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+      >
+        <div className="grid grid-cols-5 items-center h-14 px-1">
+          {navItems.slice(0, 2).map((item) => {
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectView(item.id)}
+                className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
+                  isActive ? `${accent.textClass} font-semibold` : 'text-slate-500'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[11px] leading-tight mt-0.5 truncate max-w-full px-0.5">
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+
+          <div className="flex items-center justify-center">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              disabled={!bootstrap}
+              aria-label="Catat transaksi baru"
+              className={`inline-flex items-center justify-center gap-1 px-3 min-h-[44px] min-w-[56px] rounded-xl text-xs font-semibold shadow-sm active:scale-[0.97] transition-transform disabled:opacity-50 ${accent.primaryBtnClass}`}
+            >
+              <Plus className="w-4 h-4 shrink-0" />
+              <span>Catat</span>
+            </button>
+          </div>
+
+          {navItems.slice(2, 4).map((item) => {
+            const isActive = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => handleSelectView(item.id)}
+                className={`flex flex-col items-center justify-center min-h-[44px] rounded-xl transition-colors ${
+                  isActive ? `${accent.textClass} font-semibold` : 'text-slate-500'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[11px] leading-tight mt-0.5 truncate max-w-full px-0.5">
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Drawers & Modals */}
+      {bootstrap && (
+        <TransactionDrawer
+          isOpen={drawerOpen}
+          defaultType={defaultDrawerType}
+          categories={bootstrap.categories}
+          appsScriptUrl={appsScriptUrl}
+          isSaving={isSavingBatch}
+          onClose={() => setDrawerOpen(false)}
+          onSaveBatch={handleSaveBatch}
+        />
+      )}
+
+      {bootstrap && (
+        <EditTransactionModal
+          record={editingRecord}
+          categories={bootstrap.categories}
+          onClose={() => setEditingRecord(null)}
+          onRequestConfirm={(record, updated) => {
+            setMutationError(null);
+            setPendingMutation({ kind: 'edit', record, updated });
+          }}
+        />
+      )}
+
+      <ConfirmMutationModal
+        mutation={pendingMutation}
+        isSubmitting={isMutating}
+        errorMessage={mutationError}
+        onCancel={() => {
+          setPendingMutation(null);
+          setMutationError(null);
+        }}
+        onConfirm={() => void handleConfirmMutation()}
+      />
+
+      <WriteSetupModal
+        isOpen={writeSetupOpen}
+        currentUrl={appsScriptUrl}
+        errorMessage={writeSetupError}
+        onClose={() => {
+          setWriteSetupOpen(false);
+          setDeferredDrafts(null);
+        }}
+        onSaveAppsScriptUrl={(url) => void handleSaveAppsScriptUrl(url)}
+      />
+
+      <CategoryModal
+        state={categoryModal}
+        existingRules={bootstrap?.categories.rules || []}
+        onClose={() => setCategoryModal(null)}
+        onSubmit={handleSaveCategory}
+      />
+
+      {/* Toast Notification */}
+      {toastBanner}
+    </div>
+  );
+}

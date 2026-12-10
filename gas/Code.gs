@@ -1,0 +1,4160 @@
+// 1. Atur sandi masuk web di Script Properties (ACCESS_PASSWORD) atau ubah variabel di bawah ini:
+var ACCESS_PASSWORD = 'GANTI_SANDI_ANDA';
+// 2. Untuk fitur Input Teks AI, tambahkan GEMINI_API_KEY di Project Settings > Script Properties.
+// 3. (Opsional) Bot Telegram: isi TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID di Script Properties,
+//    lalu jalankan "aktifkanWebhookTelegram" (dengan Cloudflare Worker) atau "aktifkanPollingTelegram".
+// 4. Setelah tempel kode ini, pilih fungsi "izinkanAksesAI" lalu klik Run (1x) untuk memberi izin UrlFetchApp.
+
+function izinkanAksesAI() {
+  SpreadsheetApp.getActiveSpreadsheet().getName();
+  UrlFetchApp.fetch('https://generativelanguage.googleapis.com/', { muteHttpExceptions: true });
+  Logger.log('Izin SpreadsheetApp dan UrlFetchApp aktif.');
+}
+
+var DEFAULT_SESSION_MINUTES = 60; // 1 jam
+var MIN_SESSION_MINUTES = 5;
+var MAX_SESSION_MINUTES = 10080; // 7 hari
+
+function normalizeSessionMinutes(raw) {
+  var num = Number(raw);
+  if (!isFinite(num) || num <= 0) return null;
+  var rounded = Math.round(num);
+  if (rounded < MIN_SESSION_MINUTES) return MIN_SESSION_MINUTES;
+  if (rounded > MAX_SESSION_MINUTES) return MAX_SESSION_MINUTES;
+  return rounded;
+}
+
+var _reqPropsCache = null;
+
+function getScriptPropsMap() {
+  if (!_reqPropsCache) {
+    _reqPropsCache = PropertiesService.getScriptProperties().getProperties() || {};
+  }
+  return _reqPropsCache;
+}
+
+function invalidateScriptPropsCache() {
+  _reqPropsCache = null;
+}
+
+function getConfiguredSessionMinutes(overrideRaw) {
+  var fromReq = normalizeSessionMinutes(overrideRaw);
+  if (fromReq !== null) return fromReq;
+  var propMin = getScriptPropsMap()['SESSION_TTL_MINUTES'];
+  var fromProp = normalizeSessionMinutes(propMin);
+  if (fromProp !== null) return fromProp;
+  return DEFAULT_SESSION_MINUTES;
+}
+
+function jsonOutput(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function getConfiguredPassword() {
+  var propPass = getScriptPropsMap()['ACCESS_PASSWORD'];
+  if (propPass && String(propPass).trim() !== '') {
+    return String(propPass).trim();
+  }
+  return String(ACCESS_PASSWORD || '').trim();
+}
+
+function getConfiguredSettingsPassword_() {
+  var propPass = getScriptPropsMap()['SETTINGS_PASSWORD'];
+  return propPass ? String(propPass).trim() : '';
+}
+
+function isAuthDisabled_() {
+  var propVal = String(getScriptPropsMap()['AUTH_DISABLED'] || '').trim().toLowerCase();
+  return propVal === 'true' || propVal === '1' || propVal === 'yes' || propVal === 'nonaktif';
+}
+
+function getGeminiApiKey() {
+  var key = getScriptPropsMap()['GEMINI_API_KEY'];
+  return key ? String(key).trim() : '';
+}
+
+function getSessionSecret() {
+  var secret = getScriptPropsMap()['SESSION_SECRET'];
+  if (!secret || String(secret).length < 16) {
+    secret = Utilities.getUuid() + '-' + Utilities.getUuid();
+    PropertiesService.getScriptProperties().setProperty('SESSION_SECRET', secret);
+    if (_reqPropsCache) _reqPropsCache['SESSION_SECRET'] = secret;
+  }
+  return secret;
+}
+
+function toBase64Url(bytes) {
+  return Utilities.base64EncodeWebSafe(bytes).replace(/=+$/, '');
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function signSessionToken(expiresAt) {
+  var payloadObj = { exp: expiresAt, nonce: Utilities.getUuid() };
+  var payloadBytes = Utilities.newBlob(JSON.stringify(payloadObj)).getBytes();
+  var payloadB64 = toBase64Url(payloadBytes);
+  var sigBytes = Utilities.computeHmacSha256Signature(payloadB64, getSessionSecret());
+  var sigB64 = toBase64Url(sigBytes);
+  return payloadB64 + '.' + sigB64;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string') return null;
+  var parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  var expectedBytes = Utilities.computeHmacSha256Signature(parts[0], getSessionSecret());
+  var expectedSig = toBase64Url(expectedBytes);
+  if (!constantTimeEqual(parts[1], expectedSig)) return null;
+  try {
+    var jsonStr = Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString();
+    var parsed = JSON.parse(jsonStr);
+    if (typeof parsed.exp !== 'number' || Date.now() >= parsed.exp) {
+      return null;
+    }
+    return { expiresAt: parsed.exp };
+  } catch (err) {
+    return null;
+  }
+}
+
+function parseRowValues(row, isExpense) {
+  var dateStr = String(row[0] || '').trim();
+  var dateVal = dateStr;
+  var m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    dateVal = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  }
+  if (isExpense) {
+    return [dateVal, String(row[1] || ''), String(row[2] || ''), Number(row[3]) || 0];
+  }
+  return [dateVal, String(row[1] || ''), Number(row[2]) || 0];
+}
+
+function findSheet(ss, name) {
+  var exact = ss.getSheetByName(name);
+  if (exact) return exact;
+  var lower = String(name || '').toLowerCase();
+  var sheets = ss.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName().toLowerCase() === lower) return sheets[i];
+  }
+  return null;
+}
+
+function readSheetDisplayRows(ss, sheetName, colCount) {
+  var sheet = findSheet(ss, sheetName);
+  if (!sheet) return [];
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 1) return [];
+  return sheet.getRange(1, 1, lastRow, colCount).getDisplayValues();
+}
+
+function readTopSheetDisplayRows(ss, sheetName, colCount, maxRows) {
+  var sheet = findSheet(ss, sheetName);
+  if (!sheet) return [];
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 1) return [];
+  var count = maxRows && lastRow > maxRows ? maxRows : lastRow;
+  return sheet.getRange(1, 1, count, colCount).getDisplayValues();
+}
+
+var LOG_SHEET_NAME = 'LogData';
+var LOG_DATA_HEADERS = [
+  'Waktu',
+  'Aksi',
+  'Sheet Target',
+  'Baris / Target',
+  'Data Sebelumnya',
+  'Data Sesudahnya',
+  'Ringkasan Perubahan',
+  'Status & Sumber'
+];
+
+function safeLogCellText(val) {
+  var s = String(val === undefined || val === null ? '' : val).trim();
+  if (!s) return '(kosong)';
+  if (/^[=+@-]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
+}
+
+function formatLogCurrency(num) {
+  var n = Math.round(Number(num) || 0);
+  var abs = Math.abs(n);
+  var str = String(abs);
+  var out = '';
+  while (str.length > 3) {
+    out = '.' + str.slice(-3) + out;
+    str = str.slice(0, -3);
+  }
+  out = str + out;
+  return (n < 0 ? '-Rp' : 'Rp') + out;
+}
+
+function parseLogAmount(raw) {
+  var s = String(raw || '').replace(/rp|idr|\s+/gi, '').trim();
+  if (!s) return 0;
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) {
+    s = s.replace(/,/g, '');
+  } else if (/^\d+,\d{1,2}$/.test(s)) {
+    s = s.replace(',', '.');
+  } else {
+    var dots = (s.match(/\./g) || []).length;
+    var commas = (s.match(/,/g) || []).length;
+    if (dots > 1) s = s.replace(/\./g, '');
+    if (commas > 1) s = s.replace(/,/g, '');
+    s = s.replace(/,/g, '');
+  }
+  var n = Number(s);
+  return isFinite(n) ? Math.round(Math.abs(n)) : 0;
+}
+
+function normalizeLogDate(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return '';
+  var iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    var mm1 = ('0' + Number(iso[2])).slice(-2);
+    var dd1 = ('0' + Number(iso[3])).slice(-2);
+    return iso[1] + '-' + mm1 + '-' + dd1;
+  }
+  var dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})/);
+  if (dmy) {
+    var day = Number(dmy[1]);
+    var mon = Number(dmy[2]);
+    var yr = Number(dmy[3]);
+    if (yr < 100) yr += 2000;
+    if (mon > 12 && day <= 12) {
+      var tmp = day;
+      day = mon;
+      mon = tmp;
+    }
+    return yr + '-' + ('0' + mon).slice(-2) + '-' + ('0' + day).slice(-2);
+  }
+  return s;
+}
+
+function formatTxLogSnapshot(isExpense, dateVal, descVal, catVal, amtVal) {
+  var d = dateVal || '(kosong)';
+  var k = descVal || '(kosong)';
+  var nom = formatLogCurrency(amtVal);
+  if (isExpense) {
+    return 'Tanggal: ' + d + ' | Keterangan: ' + k + ' | Kategori: ' + (catVal || '(kosong)') + ' | Nominal: ' + nom;
+  }
+  return 'Tanggal: ' + d + ' | Keterangan: ' + k + ' | Nominal: ' + nom;
+}
+
+function ensureLogDataSheet(ss) {
+  var logSheet = findSheet(ss, LOG_SHEET_NAME);
+  if (!logSheet) {
+    logSheet = ss.insertSheet(LOG_SHEET_NAME);
+  }
+  var lastRow = logSheet.getLastRow();
+  var needsHeader = lastRow < 1;
+  if (!needsHeader) {
+    var firstRow = logSheet.getRange(1, 1, 1, LOG_DATA_HEADERS.length).getDisplayValues()[0] || [];
+    var hasAnyHeaderText = false;
+    for (var h = 0; h < firstRow.length; h++) {
+      if (String(firstRow[h] || '').trim() !== '') {
+        hasAnyHeaderText = true;
+        break;
+      }
+    }
+    if (!hasAnyHeaderText) {
+      needsHeader = true;
+    }
+  }
+  if (needsHeader) {
+    var headerRange = logSheet.getRange(1, 1, 1, LOG_DATA_HEADERS.length);
+    headerRange.setValues([LOG_DATA_HEADERS]);
+    headerRange
+      .setFontWeight('bold')
+      .setBackground('#F1F5F9')
+      .setFontColor('#0F172A')
+      .setVerticalAlignment('middle');
+    logSheet.setFrozenRows(1);
+    var colWidths = [155, 135, 155, 130, 320, 320, 320, 170];
+    for (var w = 0; w < colWidths.length; w++) {
+      logSheet.setColumnWidth(w + 1, colWidths[w]);
+    }
+  } else if (logSheet.getFrozenRows() < 1) {
+    logSheet.setFrozenRows(1);
+  }
+  return logSheet;
+}
+
+function appendLogDataEntries(ss, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  var timestamp = '';
+  try {
+    var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+    var logSheet = ensureLogDataSheet(targetSs);
+    var tz = targetSs.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+    timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
+
+    var rowsToInsert = [];
+    for (var i = 0; i < entries.length; i++) {
+      var item = entries[i] || {};
+      rowsToInsert.push([
+        timestamp,
+        safeLogCellText(item.action || 'Perubahan Data'),
+        safeLogCellText(item.sheetTarget || '-'),
+        safeLogCellText(item.rowTarget || '-'),
+        safeLogCellText(item.previousData || '(tidak ada)'),
+        safeLogCellText(item.newData || '(tidak ada)'),
+        safeLogCellText(item.summary || '-'),
+        safeLogCellText(item.statusSource || 'Berhasil · Web App BukuKas')
+      ]);
+    }
+
+    logSheet.insertRowsAfter(1, rowsToInsert.length);
+    var insertRange = logSheet.getRange(2, 1, rowsToInsert.length, LOG_DATA_HEADERS.length);
+    insertRange.setValues(rowsToInsert);
+    insertRange
+      .setFontWeight('normal')
+      .setBackground(null)
+      .setFontColor('#0F172A')
+      .setVerticalAlignment('top')
+      .setWrap(true);
+    bumpDataRevision_();
+  } catch (logErr) {
+    Logger.log('Gagal menulis LogData: ' + String((logErr && logErr.message) || logErr));
+  }
+  notifyTelegramOnWebChange_(ss, entries, timestamp);
+}
+
+function cleanWebNotifText_(val) {
+  return String(val === undefined || val === null ? '' : val).replace(/^'/, '').trim();
+}
+
+function formatWebNotifSource_(rawSource) {
+  var src = cleanWebNotifText_(rawSource);
+  if (!src) return 'Web App BukuKas';
+  if (src.toLowerCase().indexOf('berhasil · ') === 0) {
+    src = src.slice(11).trim();
+  }
+  return src || 'Web App BukuKas';
+}
+
+function isMeaningfulNotifSnapshot_(val) {
+  var s = cleanWebNotifText_(val);
+  if (!s) return false;
+  var lower = s.toLowerCase();
+  return (
+    lower !== '(tidak ada)' &&
+    lower !== '(data baru)' &&
+    lower !== '(dihapus)' &&
+    lower !== '(data terhapus)' &&
+    lower !== '-'
+  );
+}
+
+function getWebNotifHeader_(actionName, count) {
+  if (actionName === 'Tambah Transaksi') {
+    return count > 1
+      ? '➕ <b>' + count + ' Transaksi Baru (Web App)</b>'
+      : '➕ <b>Transaksi Baru (Web App)</b>';
+  }
+  if (actionName === 'Edit Transaksi') return '✏️ <b>Transaksi Diedit (Web App)</b>';
+  if (actionName === 'Hapus Transaksi') return '🗑 <b>Transaksi Dihapus (Web App)</b>';
+  if (actionName === 'Tambah Kategori') return '🏷 <b>Kategori Baru (Web App)</b>';
+  if (actionName === 'Edit Kategori') return '🏷 <b>Kategori Diperbarui (Web App)</b>';
+  if (actionName === 'Pulihkan Data') return '♻️ <b>Data Dipulihkan (Web App)</b>';
+  if (
+    actionName === 'Pengaturan Login' ||
+    actionName === 'Ubah Sandi' ||
+    actionName === 'Ubah Sandi Pengaturan' ||
+    actionName === 'Ubah Durasi Sesi'
+  ) {
+    return '🔐 <b>Pengaturan Keamanan Diubah (Web App)</b>';
+  }
+  return '🔔 <b>Perubahan Data (Web App)</b>';
+}
+
+function buildWebChangeTelegramMessage_(ss, entries, timestamp) {
+  if (!Array.isArray(entries) || entries.length === 0) return '';
+  var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var resolvedTime = cleanWebNotifText_(timestamp);
+  if (!resolvedTime) {
+    var tzFallback = (targetSs && targetSs.getSpreadsheetTimeZone()) || Session.getScriptTimeZone() || 'Asia/Jakarta';
+    resolvedTime = Utilities.formatDate(new Date(), tzFallback, 'yyyy-MM-dd HH:mm:ss');
+  }
+
+  var allAppend = true;
+  for (var i = 0; i < entries.length; i++) {
+    if (cleanWebNotifText_(entries[i] && entries[i].action) !== 'Tambah Transaksi') {
+      allAppend = false;
+      break;
+    }
+  }
+
+  var firstAction = cleanWebNotifText_(entries[0] && entries[0].action);
+  var lines = [getWebNotifHeader_(firstAction, entries.length), ''];
+  var sourceLabel = formatWebNotifSource_(entries[0] && entries[0].statusSource);
+
+  if (allAppend) {
+    var expTotal = 0;
+    var incTotal = 0;
+    var expCount = 0;
+    var incCount = 0;
+    var parsedItems = [];
+
+    for (var idx = entries.length - 1; idx >= 0; idx--) {
+      var ent = entries[idx] || {};
+      var sheetT = cleanWebNotifText_(ent.sheetTarget);
+      var rowT = cleanWebNotifText_(ent.rowTarget);
+      var isExp = sheetT.toLowerCase().indexOf('pengeluaran') !== -1;
+      var parsed = parseTxLogSnapshot_(isExp, ent.newData);
+      if (parsed) {
+        if (isExp) {
+          expTotal += parsed.amt;
+          expCount += 1;
+        } else {
+          incTotal += parsed.amt;
+          incCount += 1;
+        }
+      }
+      parsedItems.push({
+        isExp: isExp,
+        parsed: parsed,
+        rowTarget: rowT,
+        summary: cleanWebNotifText_(ent.summary || sheetT)
+      });
+    }
+
+    for (var pIdx = 0; pIdx < parsedItems.length; pIdx++) {
+      var item = parsedItems[pIdx];
+      var num = pIdx + 1;
+      var blockLines = [];
+      if (item.parsed) {
+        blockLines.push('<b>' + num + '. ' + escapeTelegramHtml_(item.parsed.desc || 'Tanpa keterangan') + '</b>');
+        blockLines.push(
+          '   ' +
+            (item.isExp ? '🔴 Pengeluaran' : '🟢 Pemasukan') +
+            ' · <b>' +
+            escapeTelegramHtml_(formatLogCurrency(item.parsed.amt)) +
+            '</b>'
+        );
+        blockLines.push(
+          '   📅 ' +
+            escapeTelegramHtml_(item.parsed.date) +
+            (item.isExp && item.parsed.cat ? ' · 🏷 ' + escapeTelegramHtml_(item.parsed.cat) : '') +
+            (item.rowTarget && item.rowTarget !== '-' ? ' · ' + escapeTelegramHtml_(item.rowTarget) : '')
+        );
+      } else {
+        blockLines.push('<b>' + num + '. ' + escapeTelegramHtml_(item.summary) + '</b>');
+      }
+      var blockText = blockLines.join('\n');
+      if (lines.join('\n').length + blockText.length > 3200) {
+        lines.push('<i>...dan ' + (parsedItems.length - pIdx) + ' transaksi lainnya ikut tersimpan.</i>');
+        break;
+      }
+      lines.push(blockText);
+    }
+
+    if (expCount > 0 || incCount > 0) {
+      lines.push('');
+      if (expCount > 0) {
+        lines.push('🔴 Total Pengeluaran (' + expCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(expTotal)) + '</b>');
+      }
+      if (incCount > 0) {
+        lines.push('🟢 Total Pemasukan (' + incCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
+      }
+    }
+  } else {
+    for (var j = 0; j < entries.length; j++) {
+      var eItem = entries[j] || {};
+      var act = cleanWebNotifText_(eItem.action);
+      var target = cleanWebNotifText_(eItem.sheetTarget);
+      var rowLabel = cleanWebNotifText_(eItem.rowTarget);
+      var summaryText = cleanWebNotifText_(eItem.summary);
+      var prevText = cleanWebNotifText_(eItem.previousData);
+      var newText = cleanWebNotifText_(eItem.newData);
+
+      var detailLines = [];
+      if (entries.length > 1 && act) {
+        detailLines.push('<b>' + (j + 1) + '. ' + escapeTelegramHtml_(act) + '</b>');
+      }
+      if (target && target !== '-') {
+        detailLines.push(
+          '📄 <b>' +
+            escapeTelegramHtml_(target) +
+            '</b>' +
+            (rowLabel && rowLabel !== '-' ? ' · <code>' + escapeTelegramHtml_(rowLabel) + '</code>' : '')
+        );
+      }
+      if (summaryText && summaryText !== '-') {
+        detailLines.push('📝 ' + escapeTelegramHtml_(summaryText));
+      }
+      if (act === 'Hapus Transaksi') {
+        if (isMeaningfulNotifSnapshot_(prevText)) {
+          detailLines.push('• Data dihapus: <i>' + escapeTelegramHtml_(prevText) + '</i>');
+        }
+      } else if (act === 'Tambah Kategori') {
+        if (isMeaningfulNotifSnapshot_(newText)) {
+          detailLines.push('• Detail: <b>' + escapeTelegramHtml_(newText) + '</b>');
+        }
+      } else {
+        if (isMeaningfulNotifSnapshot_(prevText)) {
+          detailLines.push('• Sebelum: <i>' + escapeTelegramHtml_(prevText) + '</i>');
+        }
+        if (isMeaningfulNotifSnapshot_(newText)) {
+          detailLines.push('• Sesudah: <b>' + escapeTelegramHtml_(newText) + '</b>');
+        }
+      }
+
+      var entryBlock = detailLines.join('\n');
+      if (lines.join('\n').length + entryBlock.length > 3400) {
+        lines.push('<i>...dan ' + (entries.length - j) + ' perubahan lainnya tercatat di LogData.</i>');
+        break;
+      }
+      lines.push(entryBlock);
+    }
+  }
+
+  lines.push('');
+  lines.push('🕒 <i>' + escapeTelegramHtml_(resolvedTime) + '</i> · <i>' + escapeTelegramHtml_(sourceLabel) + '</i>');
+  return lines.join('\n').slice(0, 4050);
+}
+
+function notifyTelegramOnWebChange_(ss, entries, timestamp) {
+  try {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    var botToken = getTelegramBotToken_();
+    if (!botToken) return;
+    var chatIds = getAllowedTelegramChatIds_();
+    if (!chatIds || chatIds.length === 0) return;
+
+    var webEntries = [];
+    for (var i = 0; i < entries.length; i++) {
+      var ent = entries[i] || {};
+      var srcLower = String(ent.statusSource || '').toLowerCase();
+      if (srcLower.indexOf('bot telegram') !== -1) continue;
+      webEntries.push(ent);
+    }
+    if (webEntries.length === 0) return;
+
+    var msgHtml = buildWebChangeTelegramMessage_(ss, webEntries, timestamp);
+    if (!msgHtml) return;
+
+    for (var c = 0; c < chatIds.length; c++) {
+      sendTelegramMessage_(botToken, chatIds[c], msgHtml);
+    }
+  } catch (notifErr) {
+    Logger.log('Gagal kirim notifikasi Telegram: ' + String((notifErr && notifErr.message) || notifErr));
+  }
+}
+
+function getDataRevisionSeq_() {
+  try {
+    return String(PropertiesService.getScriptProperties().getProperty('DATA_REVISION_SEQ') || '0');
+  } catch (e) {
+    return '0';
+  }
+}
+
+function bumpDataRevision_() {
+  try {
+    var nextVal = String(Date.now()) + '-' + Math.floor(Math.random() * 10000);
+    PropertiesService.getScriptProperties().setProperty('DATA_REVISION_SEQ', nextVal);
+    invalidateScriptPropsCache();
+  } catch (e) {}
+}
+
+function computeDataRevision_(ss) {
+  var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var expSheet = findSheet(targetSs, 'input PENGELUARAN');
+  var incSheet = findSheet(targetSs, 'input PEMASUKAN');
+  var catSheet = findSheet(targetSs, 'KATEGORI');
+  var logSheet = findSheet(targetSs, LOG_SHEET_NAME);
+
+  var expLast = expSheet ? expSheet.getLastRow() : 0;
+  var incLast = incSheet ? incSheet.getLastRow() : 0;
+  var catLast = catSheet ? catSheet.getLastRow() : 0;
+  var logLast = logSheet ? logSheet.getLastRow() : 0;
+
+  var logHead = '';
+  if (logSheet && logLast >= 2) {
+    var row2 = logSheet.getRange(2, 1, 1, 4).getDisplayValues()[0] || [];
+    logHead = [
+      String(row2[0] || '').trim(),
+      String(row2[1] || '').trim(),
+      String(row2[2] || '').trim(),
+      String(row2[3] || '').trim()
+    ].join('|');
+  }
+
+  var iconRaw = '';
+  try {
+    iconRaw = String(getScriptProp_('CATEGORY_ICONS_JSON') || '');
+  } catch (e) {
+    iconRaw = '';
+  }
+
+  return [
+    'v1',
+    getDataRevisionSeq_(),
+    expLast,
+    incLast,
+    catLast,
+    logLast,
+    logHead,
+    iconRaw.length
+  ].join('::');
+}
+
+function getCategoryIconsMap() {
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty('CATEGORY_ICONS_JSON');
+    if (!raw) return {};
+    var parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function setCategoryIconInProps(name, iconKey, oldName, hasExplicitIcon) {
+  var map = getCategoryIconsMap();
+  var normNew = String(name || '').trim().toLowerCase();
+  var normOld = String(oldName || '').trim().toLowerCase();
+  var prevIcon = (normOld && map[normOld]) || (normNew && map[normNew]) || '';
+  var migrated = normOld && normOld !== normNew && map[normOld] ? map[normOld] : '';
+  if (normOld && normOld !== normNew) {
+    delete map[normOld];
+  }
+  var nextIcon = prevIcon;
+  if (hasExplicitIcon) {
+    var cleanIcon = String(iconKey || '').trim().slice(0, 60);
+    if (normNew) {
+      if (cleanIcon) {
+        map[normNew] = cleanIcon;
+      } else {
+        delete map[normNew];
+      }
+    }
+    nextIcon = cleanIcon;
+  } else if (migrated && normNew) {
+    map[normNew] = migrated;
+    nextIcon = migrated;
+  }
+  PropertiesService.getScriptProperties().setProperty('CATEGORY_ICONS_JSON', JSON.stringify(map));
+  return { prevIcon: prevIcon, nextIcon: nextIcon };
+}
+
+function normalizeParsedItem(raw, categoryNames, fallbackDate) {
+  var rawType = String((raw && raw.type) || '').toLowerCase().trim();
+  var type = rawType === 'pemasukan' ? 'pemasukan' : 'pengeluaran';
+  var amountNum = Number(raw && raw.amount);
+  if (!isFinite(amountNum) || amountNum <= 0) return null;
+
+  var candidateDate = String((raw && raw.date) || '').trim();
+  var date = /^\d{4}-\d{2}-\d{2}$/.test(candidateDate) ? candidateDate : fallbackDate;
+
+  var matchedCategory = '';
+  if (type === 'pengeluaran') {
+    var rawCategory = String((raw && raw.category) || '').trim();
+    if (categoryNames.length > 0) {
+      for (var i = 0; i < categoryNames.length; i++) {
+        if (categoryNames[i].toLowerCase() === rawCategory.toLowerCase()) {
+          matchedCategory = categoryNames[i];
+          break;
+        }
+      }
+      if (!matchedCategory && rawCategory) {
+        for (var j = 0; j < categoryNames.length; j++) {
+          var catLower = categoryNames[j].toLowerCase();
+          var rawLower = rawCategory.toLowerCase();
+          if (catLower.indexOf(rawLower) !== -1 || rawLower.indexOf(catLower) !== -1) {
+            matchedCategory = categoryNames[j];
+            break;
+          }
+        }
+      }
+      if (!matchedCategory) {
+        matchedCategory = categoryNames[0];
+      }
+    } else {
+      matchedCategory = rawCategory || 'Lainnya';
+    }
+  }
+
+  var description = String((raw && raw.description) || '').trim() || 'Transaksi';
+  var note = String((raw && raw.note) || '').trim();
+
+  var result = {
+    type: type,
+    date: date,
+    category: matchedCategory,
+    amount: Math.round(amountNum),
+    description: description
+  };
+  if (note) result.note = note;
+  return result;
+}
+
+function getDynamicParseConfig(text) {
+  var len = String(text || '').length;
+  if (len <= 180) {
+    return {
+      maxTokens: 1024,
+      preferBudgetZero: true
+    };
+  }
+  if (len <= 800) {
+    return {
+      maxTokens: 3072,
+      preferBudgetZero: false
+    };
+  }
+  return {
+    maxTokens: 8192,
+    preferBudgetZero: false
+  };
+}
+
+function buildGeminiFetchReq(target, apiKey, systemInstruction, contents, responseSchema, maxTokens) {
+  var genCfg = {
+    maxOutputTokens: maxTokens || 2048,
+    responseMimeType: 'application/json',
+    responseSchema: responseSchema
+  };
+  if (target.thinkingMode === 'minimal') {
+    genCfg.thinkingConfig = { thinkingLevel: 'MINIMAL' };
+  } else if (target.thinkingMode === 'budget0') {
+    genCfg.thinkingConfig = { thinkingBudget: 0 };
+  } else if (target.thinkingMode === 'low') {
+    genCfg.thinkingConfig = { thinkingLevel: 'LOW' };
+  }
+  return {
+    url: target.url,
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-goog-api-key': apiKey
+    },
+    payload: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: contents,
+      generationConfig: genCfg
+    }),
+    muteHttpExceptions: true
+  };
+}
+
+function parseAiJsonText(rawText) {
+  var cleaned = String(rawText || '').trim();
+  cleaned = cleaned
+    .replace(new RegExp('^\\x60{3}(?:json)?\\s*', 'i'), '')
+    .replace(new RegExp('\\s*\\x60{3}$', 'i'), '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (e1) {}
+  var firstBrace = cleaned.indexOf('{');
+  var lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    var slice = cleaned.slice(firstBrace, lastBrace + 1);
+    try {
+      return JSON.parse(slice);
+    } catch (e2) {}
+  }
+  return null;
+}
+
+function parseGeminiHttpResponse(res) {
+  var code = res.getResponseCode();
+  var rawBody = res.getContentText();
+  if (code >= 200 && code < 300) {
+    try {
+      var data = JSON.parse(rawBody);
+      var candidate = data.candidates && data.candidates[0];
+      var finishReason = candidate && candidate.finishReason;
+      var parts = (candidate && candidate.content && candidate.content.parts) || [];
+      var textChunks = [];
+      for (var pIdx = 0; pIdx < parts.length; pIdx++) {
+        if (parts[pIdx] && !parts[pIdx].thought && parts[pIdx].text) {
+          textChunks.push(String(parts[pIdx].text));
+        }
+      }
+      var responseText = textChunks.join('');
+      if (responseText) {
+        var parsedObj = parseAiJsonText(responseText);
+        if (parsedObj) {
+          return { ok: true, code: code, parsed: parsedObj };
+        }
+        if (finishReason === 'MAX_TOKENS') {
+          return {
+            ok: false,
+            code: code,
+            error: 'Teks terlalu panjang sehingga hasil AI terpotong. Coba pecah teks menjadi beberapa bagian yang lebih pendek.'
+          };
+        }
+        return { ok: false, code: code, error: 'Respons AI tidak dalam format JSON yang valid. Silakan coba lagi.' };
+      }
+    } catch (jsonErr) {
+      return { ok: false, code: code, error: 'Respons AI tidak dalam format JSON yang valid. Silakan coba lagi.' };
+    }
+  }
+  var errMsg = 'Gemini API error (' + code + ')';
+  try {
+    var errObj = JSON.parse(rawBody);
+    if (errObj && errObj.error && errObj.error.message) {
+      errMsg = errObj.error.message;
+    }
+  } catch (ignore) {}
+  return { ok: false, code: code, error: errMsg };
+}
+
+function saveFastestGeminiTarget(scriptCache, scriptProps, keyTag, targetId, prevId, prevTag) {
+  scriptCache.put('FAST_GEMINI_V6_' + keyTag, targetId, 21600);
+  if (prevId !== targetId || prevTag !== keyTag) {
+    scriptProps.setProperty('FASTEST_GEMINI_V6_ID', targetId);
+    scriptProps.setProperty('FASTEST_GEMINI_V6_TAG', keyTag);
+    if (_reqPropsCache) {
+      _reqPropsCache['FASTEST_GEMINI_V6_ID'] = targetId;
+      _reqPropsCache['FASTEST_GEMINI_V6_TAG'] = keyTag;
+    }
+  }
+}
+
+function clearFastestGeminiTarget(scriptCache, scriptProps, keyTag) {
+  scriptCache.remove('FAST_GEMINI_V6_' + keyTag);
+  scriptProps.deleteProperty('FASTEST_GEMINI_V6_ID');
+  scriptProps.deleteProperty('FASTEST_GEMINI_V6_TAG');
+  if (_reqPropsCache) {
+    delete _reqPropsCache['FASTEST_GEMINI_V6_ID'];
+    delete _reqPropsCache['FASTEST_GEMINI_V6_TAG'];
+  }
+}
+
+function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema, maxTokens, preferBudgetZero) {
+  var isVertexExpressKey = apiKey.indexOf('AQ.') === 0;
+  var fastBatch = isVertexExpressKey
+    ? (preferBudgetZero
+        ? [
+            {
+              id: 'v1-35lite-b0',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'v1-31lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]
+        : [
+            {
+              id: 'v1-31lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'v1-35lite-b0',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex)',
+              url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'v1b1-35lite-min',
+              host: 'aiplatform.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (Vertex Beta)',
+              url: 'https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ])
+    : (preferBudgetZero
+        ? [
+            {
+              id: 'as-35lite-b0',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'as-35lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'as-31lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]
+        : [
+            {
+              id: 'as-35lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            },
+            {
+              id: 'as-35lite-b0',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+              thinkingMode: 'budget0'
+            },
+            {
+              id: 'as-31lite-min',
+              host: 'generativelanguage.googleapis.com',
+              label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+              url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+              thinkingMode: 'minimal'
+            }
+          ]);
+
+  var fallbackBatch = isVertexExpressKey
+    ? [
+        {
+          id: 'v1-35lite-none',
+          host: 'aiplatform.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (Vertex)',
+          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'none'
+        },
+        {
+          id: 'v1-4hyd-low',
+          host: 'aiplatform.googleapis.com',
+          label: 'Gemini 4 Hydrogen (Vertex)',
+          url: 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-hydrogen:generateContent',
+          thinkingMode: 'low'
+        },
+        {
+          id: 'as-35lite-min',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'minimal'
+        },
+        {
+          id: 'as-31lite-min',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.1 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+          thinkingMode: 'minimal'
+        }
+      ]
+    : [
+        {
+          id: 'as-35lite-none',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 3.5 Flash-Lite (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',
+          thinkingMode: 'none'
+        },
+        {
+          id: 'as-4hyd-low',
+          host: 'generativelanguage.googleapis.com',
+          label: 'Gemini 4 Hydrogen (AI Studio)',
+          url: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent',
+          thinkingMode: 'low'
+        }
+      ];
+
+  var allTargets = fastBatch.concat(fallbackBatch);
+  var targetById = {};
+  for (var idx = 0; idx < allTargets.length; idx++) {
+    if (!targetById[allTargets[idx].id]) {
+      targetById[allTargets[idx].id] = allTargets[idx];
+    }
+  }
+
+  var scriptCache = CacheService.getScriptCache();
+  var scriptProps = PropertiesService.getScriptProperties();
+  var reqProps = getScriptPropsMap();
+  var keyTag = apiKey.slice(0, 10);
+  var cachedId = scriptCache.get('FAST_GEMINI_V6_' + keyTag) || '';
+  var cachedTag = cachedId ? keyTag : '';
+  if (!cachedId) {
+    cachedId = reqProps['FASTEST_GEMINI_V6_ID'] || '';
+    cachedTag = reqProps['FASTEST_GEMINI_V6_TAG'] || '';
+  }
+
+  var lastError = 'Gagal menghubungi Gemini AI.';
+  var lastStatusCode = 0;
+
+  if (cachedId && cachedTag === keyTag && targetById[cachedId]) {
+    var cachedTarget = targetById[cachedId];
+    var singleStart = Date.now();
+    try {
+      var singleRes = UrlFetchApp.fetch(
+        cachedTarget.url,
+        buildGeminiFetchReq(cachedTarget, apiKey, systemInstruction, contents, responseSchema, maxTokens)
+      );
+      var singleParsed = parseGeminiHttpResponse(singleRes);
+      if (singleParsed.ok) {
+        if (Date.now() - singleStart > 4500) {
+          clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+        } else {
+          scriptCache.put('FAST_GEMINI_V6_' + keyTag, cachedId, 21600);
+        }
+        return {
+          ok: true,
+          parsed: singleParsed.parsed,
+          usedApi: cachedTarget.label
+        };
+      }
+      lastStatusCode = singleParsed.code;
+      lastError = singleParsed.error || lastError;
+      clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+    } catch (singleErr) {
+      var singleErrMsg = String((singleErr && singleErr.message) || singleErr || '');
+      if (/permission|urlfetchapp|auth/i.test(singleErrMsg)) {
+        return {
+          ok: false,
+          error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
+        };
+      }
+      lastError = 'Gagal memanggil Gemini API: ' + singleErrMsg;
+      clearFastestGeminiTarget(scriptCache, scriptProps, keyTag);
+    }
+  }
+
+  var batches = [fastBatch, fallbackBatch];
+  for (var b = 0; b < batches.length; b++) {
+    var batch = batches[b];
+    var reqs = [];
+    for (var r = 0; r < batch.length; r++) {
+      if (batch[r].id === cachedId) continue;
+      reqs.push({
+        target: batch[r],
+        req: buildGeminiFetchReq(batch[r], apiKey, systemInstruction, contents, responseSchema, maxTokens)
+      });
+    }
+    if (reqs.length === 0) continue;
+
+    var fetchPayloads = [];
+    for (var fp = 0; fp < reqs.length; fp++) {
+      fetchPayloads.push(reqs[fp].req);
+    }
+
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(fetchPayloads);
+    } catch (batchErr) {
+      var batchErrMsg = String((batchErr && batchErr.message) || batchErr || '');
+      if (/permission|urlfetchapp|auth/i.test(batchErrMsg)) {
+        return {
+          ok: false,
+          error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
+        };
+      }
+      lastError = 'Gagal memanggil Gemini API: ' + batchErrMsg;
+      continue;
+    }
+
+    for (var k = 0; k < responses.length; k++) {
+      var candTarget = reqs[k].target;
+      var candParsed = parseGeminiHttpResponse(responses[k]);
+      if (candParsed.ok) {
+        saveFastestGeminiTarget(scriptCache, scriptProps, keyTag, candTarget.id, cachedId, cachedTag);
+        return {
+          ok: true,
+          parsed: candParsed.parsed,
+          usedApi: candTarget.label
+        };
+      }
+      lastStatusCode = candParsed.code;
+      lastError = candParsed.error || lastError;
+    }
+  }
+
+  if (lastStatusCode === 503 || /high demand/i.test(lastError)) {
+    return {
+      ok: false,
+      error: 'Server Gemini AI sedang mengalami lonjakan trafik sementara (503). Tunggu beberapa detik lalu coba proses lagi.'
+    };
+  }
+  if (/has not been used in project|is disabled|SERVICE_DISABLED/i.test(lastError)) {
+    return {
+      ok: false,
+      error: 'API Gemini pada project Google Cloud Anda belum diaktifkan, atau GEMINI_API_KEY berasal dari project yang API-nya nonaktif. Solusi termudah: buat API key gratis baru di https://aistudio.google.com/apikey lalu tempel ke Script Properties (GEMINI_API_KEY). Detail: ' + lastError
+    };
+  }
+  return { ok: false, error: lastError };
+}
+
+function readCategoryRulesFromSheet_(ss) {
+  var rows = readSheetDisplayRows(ss, 'KATEGORI', 2);
+  var rules = [];
+  for (var i = 0; i < rows.length; i++) {
+    var name = String((rows[i] && rows[i][0]) || '').trim();
+    var guide = String((rows[i] && rows[i][1]) || '').trim();
+    if (!name) continue;
+    var norm = name.toLowerCase();
+    if (i === 0 && (norm === 'kategori' || norm === 'category')) continue;
+    rules.push({ name: name, guide: guide });
+  }
+  return rules;
+}
+
+function parseTransactionsCore_(text, rawRules, rawRefDate) {
+  var apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: 'GEMINI_API_KEY belum diatur di Apps Script (Project Settings > Script Properties).'
+    };
+  }
+
+  var cleanText = String(text || '').trim();
+  if (!cleanText) {
+    return { ok: false, error: 'Teks transaksi tidak boleh kosong.' };
+  }
+
+  var inputRules = Array.isArray(rawRules) ? rawRules : [];
+  var categoryRules = [];
+  var categoryNames = [];
+  for (var i = 0; i < inputRules.length; i++) {
+    var rName = String((inputRules[i] && inputRules[i].name) || '').trim();
+    var rGuide = String((inputRules[i] && inputRules[i].guide) || '').trim();
+    if (rName) {
+      categoryRules.push({ name: rName, guide: rGuide });
+      categoryNames.push(rName);
+    }
+  }
+
+  var refDate = String(rawRefDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
+    var tzFallback = Session.getScriptTimeZone() || 'Asia/Jakarta';
+    try {
+      var activeSs = SpreadsheetApp.getActiveSpreadsheet();
+      if (activeSs && activeSs.getSpreadsheetTimeZone()) {
+        tzFallback = activeSs.getSpreadsheetTimeZone();
+      }
+    } catch (ignoreTz) {}
+    refDate = Utilities.formatDate(new Date(), tzFallback, 'yyyy-MM-dd');
+  }
+
+  var rulesLines = [];
+  if (categoryRules.length > 0) {
+    for (var k = 0; k < categoryRules.length; k++) {
+      rulesLines.push((k + 1) + '. "' + categoryRules[k].name + '" — ' + (categoryRules[k].guide || '(umum)'));
+    }
+  } else {
+    rulesLines.push('1. "Lainnya" — pengeluaran umum');
+  }
+
+  var systemInstruction = [
+    'Ekstrak catatan transaksi Indonesia ke JSON array "transactions".',
+    '1. PEMISAHAN WAJIB: Jika item dipisah koma (,), titik koma (;), atau baris baru, ATAU masing-masing item punya nominal sendiri (contoh: "Bakpao 3rb, ayam goreng 5rb, pentol 6rb"), WAJIB pisahkan menjadi transaksi TERPISAH (3 objek berbeda: 3000, 5000, 6000). JANGAN PERNAH digabung jadi 1 transaksi.',
+    '2. PENGGABUNGAN HANYA JIKA: beberapa item disebut TANPA koma pemisah nominal dan hanya ada 1 nominal di akhir (contoh: "nasi pecel 3 kerupuk 2 10.000" -> 1 transaksi total 10000).',
+    '3. type: "pengeluaran"|"pemasukan" (default pengeluaran).',
+    '4. category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "". Evaluasi tiap item; jika ada penerima/tujuan (untuk bapak/ibu/orang tua/keluarga/teman/kado/donasi), prioritaskan kategori penerima.',
+    '5. amount: integer IDR ("3rb"/"3k"=3000, "10.000"=10000, "1.5jt"=1500000). ATURAN PERKALIAN KETAT: JANGAN PERNAH mengalikan qty x nominal ("ayam 2 3rb" -> amount WAJIB 3000, description "ayam 2"; "bakso 3 15rb" -> amount 15000). HANYA kalikan qty x harga jika ada tanda "@" ("ayam 2 @3rb" -> 6000) ATAU akhiran "an"/"-an" pada harga ("ayam 2 3rban", "ayam 2 3000-an" -> 6000).',
+    '6. date: YYYY-MM-DD (hari ini ' + refDate + '). description: ringkas & jelas per item.'
+  ].join('\n');
+
+  var userPrompt = [
+    'Tanggal: ' + refDate,
+    'Kategori:',
+    rulesLines.join('\n'),
+    'Teks: ' + cleanText
+  ].join('\n');
+
+  var responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      transactions: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            type: { type: 'STRING' },
+            date: { type: 'STRING' },
+            description: { type: 'STRING' },
+            category: { type: 'STRING' },
+            amount: { type: 'NUMBER' }
+          },
+          required: ['type', 'date', 'description', 'category', 'amount']
+        }
+      }
+    },
+    required: ['transactions']
+  };
+
+  var parseCfg = getDynamicParseConfig(cleanText);
+  var geminiRes = callFastGeminiJson(
+    apiKey,
+    systemInstruction,
+    [{ role: 'user', parts: [{ text: userPrompt }] }],
+    responseSchema,
+    parseCfg.maxTokens,
+    parseCfg.preferBudgetZero
+  );
+  if (!geminiRes.ok) {
+    return { ok: false, error: geminiRes.error };
+  }
+
+  var rawItems = Array.isArray(geminiRes.parsed && geminiRes.parsed.transactions) ? geminiRes.parsed.transactions : [];
+  var normalized = [];
+  for (var x = 0; x < rawItems.length; x++) {
+    var item = normalizeParsedItem(rawItems[x], categoryNames, refDate);
+    if (item) normalized.push(item);
+  }
+
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      error: 'Tidak ditemukan nominal transaksi yang valid dari teks tersebut. Contoh: "nasi pecel 15rb".'
+    };
+  }
+
+  return { ok: true, transactions: normalized, usedApi: geminiRes.usedApi };
+}
+
+function handleParseTransactions(body) {
+  return jsonOutput(parseTransactionsCore_(body.text, body.categoryRules, body.referenceDate));
+}
+
+function cleanSourceModelLabel_(val) {
+  return String(val || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 120);
+}
+
+function formatWebAppendSource_(sourceApi) {
+  var clean = cleanSourceModelLabel_(sourceApi);
+  return clean ? 'Berhasil · Web App · AI: ' + clean : 'Berhasil · Web App (Input Manual)';
+}
+
+function formatChannelAiSource_(channelName, usedApi) {
+  var clean = cleanSourceModelLabel_(usedApi);
+  return clean ? 'Berhasil · ' + channelName + ' · AI: ' + clean : 'Berhasil · ' + channelName;
+}
+
+function appendTransactionsToSheet_(ss, sheetTitle, rows, isExpense, statusSource) {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  var sheet = findSheet(ss, sheetTitle);
+  if (!sheet) {
+    throw new Error('Sheet tidak ditemukan: ' + sheetTitle);
+  }
+  var colA = sheet.getRange(1, 1, sheet.getMaxRows(), 1).getValues();
+  var lastRow = 1;
+  for (var i = colA.length - 1; i >= 0; i--) {
+    if (String(colA[i][0]).trim() !== '') { lastRow = i + 1; break; }
+  }
+  var values = rows.map(function(r) {
+    return parseRowValues(Array.isArray(r) ? r : [], isExpense);
+  });
+  sheet.getRange(lastRow + 1, 1, values.length, values[0].length).setValues(values);
+
+  var appendLogs = [];
+  var logSource = statusSource || 'Berhasil · Web App (Input Manual)';
+  for (var aIdx = rows.length - 1; aIdx >= 0; aIdx--) {
+    var rawAppend = Array.isArray(rows[aIdx]) ? rows[aIdx] : [];
+    var appDate = normalizeLogDate(rawAppend[0]) || String(rawAppend[0] || '').trim();
+    var appDesc = String(rawAppend[1] || '').trim();
+    var appCat = isExpense ? String(rawAppend[2] || '').trim() : '';
+    var appAmt = Math.round(Number(rawAppend[isExpense ? 3 : 2]) || 0);
+    var insertedRowNum = lastRow + 1 + aIdx;
+    appendLogs.push({
+      action: 'Tambah Transaksi',
+      sheetTarget: sheet.getName(),
+      rowTarget: 'Baris ' + insertedRowNum,
+      previousData: '(data baru)',
+      newData: formatTxLogSnapshot(isExpense, appDate, appDesc, appCat, appAmt),
+      summary: 'Menambah transaksi ' + (isExpense ? 'pengeluaran' : 'pemasukan') + ' (' + (appDesc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(appAmt) + ')',
+      statusSource: logSource
+    });
+  }
+  appendLogDataEntries(ss, appendLogs);
+  return values.length;
+}
+
+// ==================== INTEGRASI BOT TELEGRAM (DENGAN PRATINJAU) ====================
+
+function getTelegramBotToken_() {
+  var token = getScriptPropsMap()['TELEGRAM_BOT_TOKEN'];
+  return token ? String(token).trim() : '';
+}
+
+function getAllowedTelegramChatIds_() {
+  var raw = String(getScriptPropsMap()['TELEGRAM_ALLOWED_CHAT_ID'] || '').trim();
+  if (!raw) return [];
+  var parts = raw.split(/[\s,;]+/);
+  var ids = [];
+  for (var i = 0; i < parts.length; i++) {
+    var cleaned = String(parts[i] || '').trim();
+    if (cleaned) ids.push(cleaned);
+  }
+  return ids;
+}
+
+function isTelegramChatAuthorized_(chatId) {
+  var allowed = getAllowedTelegramChatIds_();
+  var target = String(chatId || '').trim();
+  if (!target || allowed.length === 0) return false;
+  for (var i = 0; i < allowed.length; i++) {
+    if (constantTimeEqual(allowed[i], target)) return true;
+  }
+  return false;
+}
+
+function getTelegramWebhookSecret_() {
+  var s = getScriptPropsMap()['TELEGRAM_WEBHOOK_SECRET'];
+  return s ? String(s).trim() : '';
+}
+
+function escapeTelegramHtml_(val) {
+  return String(val === undefined || val === null ? '' : val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function callTelegramApi_(botToken, method, payload) {
+  var url = 'https://api.telegram.org/bot' + botToken + '/' + method;
+  try {
+    var res = UrlFetchApp.fetch(url, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload || {}),
+      muteHttpExceptions: true
+    });
+    var code = res.getResponseCode();
+    var text = res.getContentText();
+    var parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch (ignoreJson) {}
+    if (code >= 200 && code < 300 && parsed && parsed.ok) {
+      return { ok: true, result: parsed.result };
+    }
+    return {
+      ok: false,
+      error: (parsed && parsed.description) || ('Telegram API HTTP ' + code)
+    };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err || 'Telegram error') };
+  }
+}
+
+function sendTelegramMessage_(botToken, chatId, htmlText, replyMarkup) {
+  var payload = {
+    chat_id: chatId,
+    text: htmlText,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  return callTelegramApi_(botToken, 'sendMessage', payload);
+}
+
+function editTelegramMessage_(botToken, chatId, messageId, htmlText, replyMarkup) {
+  var payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text: htmlText,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true
+  };
+  if (replyMarkup) payload.reply_markup = replyMarkup;
+  return callTelegramApi_(botToken, 'editMessageText', payload);
+}
+
+function buildTelegramPreviewMessage_(items, usedApi) {
+  var expTotal = 0;
+  var incTotal = 0;
+  var expCount = 0;
+  var incCount = 0;
+  var lines = ['📋 <b>Pratinjau Transaksi</b>', ''];
+
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    var isInc = item.type === 'pemasukan';
+    if (isInc) {
+      incTotal += item.amount;
+      incCount += 1;
+    } else {
+      expTotal += item.amount;
+      expCount += 1;
+    }
+    var badge = isInc ? '🟢 Pemasukan' : '🔴 Pengeluaran';
+    var entryLines = [
+      '<b>' + (i + 1) + '. ' + escapeTelegramHtml_(item.description) + '</b>',
+      '   ' + badge + ' · <b>' + escapeTelegramHtml_(formatLogCurrency(item.amount)) + '</b>',
+      '   📅 ' + escapeTelegramHtml_(item.date) + (isInc ? '' : ' · 🏷 ' + escapeTelegramHtml_(item.category || 'Lainnya'))
+    ];
+    var block = entryLines.join('\n');
+    if (lines.join('\n').length + block.length > 3300) {
+      lines.push('<i>...dan ' + (items.length - i) + ' item lainnya (tetap ikut tersimpan)</i>');
+      break;
+    }
+    lines.push(block);
+  }
+
+  lines.push('');
+  lines.push('<b>Ringkasan (' + items.length + ' transaksi):</b>');
+  if (expCount > 0) {
+    lines.push('• Pengeluaran (' + expCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(expTotal)) + '</b>');
+  }
+  if (incCount > 0) {
+    lines.push('• Pemasukan (' + incCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
+  }
+  if (usedApi) {
+    lines.push('🤖 Model AI: <i>' + escapeTelegramHtml_(usedApi) + '</i>');
+  }
+  lines.push('');
+  lines.push('<i>Periksa pratinjau di atas sebelum disimpan ke Google Sheets (berlaku 15 menit).</i>');
+  return lines.join('\n');
+}
+
+function buildTelegramSavedMessage_(items) {
+  var expTotal = 0;
+  var incTotal = 0;
+  var lines = ['✅ <b>Tersimpan ke Google Sheets</b>', ''];
+
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    var isInc = item.type === 'pemasukan';
+    if (isInc) incTotal += item.amount;
+    else expTotal += item.amount;
+
+    var block = (i + 1) + '. <b>' + escapeTelegramHtml_(item.description) + '</b> — ' +
+      escapeTelegramHtml_(formatLogCurrency(item.amount)) +
+      (isInc ? ' (Pemasukan)' : ' [' + escapeTelegramHtml_(item.category || 'Lainnya') + ']');
+    if (lines.join('\n').length + block.length > 3500) {
+      lines.push('<i>...dan ' + (items.length - i) + ' transaksi lainnya telah tersimpan.</i>');
+      break;
+    }
+    lines.push(block);
+  }
+
+  lines.push('');
+  if (expTotal > 0) lines.push('🔴 Total Pengeluaran: <b>' + escapeTelegramHtml_(formatLogCurrency(expTotal)) + '</b>');
+  if (incTotal > 0) lines.push('🟢 Total Pemasukan: <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
+  return lines.join('\n');
+}
+
+function extractSheetDateIso_(rawVal, dispVal, tz) {
+  if (Object.prototype.toString.call(rawVal) === '[object Date]' && !isNaN(rawVal.getTime())) {
+    return Utilities.formatDate(rawVal, tz, 'yyyy-MM-dd');
+  }
+  var norm = normalizeLogDate(dispVal || rawVal);
+  return /^\d{4}-\d{2}-\d{2}$/.test(norm) ? norm : '';
+}
+
+function extractSheetNumber_(rawVal, dispVal) {
+  if (typeof rawVal === 'number' && isFinite(rawVal)) {
+    return Math.round(Math.abs(rawVal));
+  }
+  return parseLogAmount(dispVal || rawVal);
+}
+
+function getTzNowIso_(ss, offsetDays) {
+  var tz = (ss && ss.getSpreadsheetTimeZone()) || Session.getScriptTimeZone() || 'Asia/Jakarta';
+  var d = new Date();
+  if (offsetDays) {
+    d.setDate(d.getDate() + Number(offsetDays));
+  }
+  return Utilities.formatDate(d, tz, 'yyyy-MM-dd');
+}
+
+function parseIndonesianAmountInput_(raw) {
+  var s = String(raw || '').toLowerCase().replace(/rp|idr|\s+/g, '').trim();
+  if (!s) return 0;
+  var mult = 1;
+  if (/(jt|juta)$/.test(s)) {
+    mult = 1000000;
+    s = s.replace(/(jt|juta)$/, '');
+  } else if (/(rb|ribu|k)$/.test(s)) {
+    mult = 1000;
+    s = s.replace(/(rb|ribu|k)$/, '');
+  }
+  if (!s) return 0;
+  if (mult > 1) {
+    var normFloat = s.replace(',', '.');
+    if (/^\d{1,3}(\.\d{3})+$/.test(s)) {
+      normFloat = s.replace(/\./g, '');
+    }
+    var f = Number(normFloat);
+    return isFinite(f) && f > 0 ? Math.round(f * mult) : 0;
+  }
+  return parseLogAmount(s);
+}
+
+function parseIndonesianDateInput_(raw, ss) {
+  var s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'hari ini' || s === 'today') return getTzNowIso_(ss, 0);
+  if (s === 'kemarin' || s === 'yesterday') return getTzNowIso_(ss, -1);
+  var norm = normalizeLogDate(s);
+  return /^\d{4}-\d{2}-\d{2}$/.test(norm) ? norm : '';
+}
+
+function setTelegramChatState_(chatId, stateObj) {
+  CacheService.getScriptCache().put('TG_STATE_' + String(chatId), JSON.stringify(stateObj), 600);
+}
+
+function getTelegramChatState_(chatId) {
+  try {
+    var raw = CacheService.getScriptCache().get('TG_STATE_' + String(chatId));
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function clearTelegramChatState_(chatId) {
+  CacheService.getScriptCache().remove('TG_STATE_' + String(chatId));
+}
+
+function readAllTelegramTxRows_(ss) {
+  var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+  var expSheet = findSheet(ss, 'input PENGELUARAN');
+  var incSheet = findSheet(ss, 'input PEMASUKAN');
+  var list = [];
+
+  if (expSheet && expSheet.getLastRow() >= 2) {
+    var expCount = expSheet.getLastRow() - 1;
+    var expRange = expSheet.getRange(2, 1, expCount, 4);
+    var expVals = expRange.getValues();
+    var expDisps = expRange.getDisplayValues();
+    for (var i = 0; i < expVals.length; i++) {
+      var amt = extractSheetNumber_(expVals[i][3], expDisps[i][3]);
+      var desc = String(expDisps[i][1] || expVals[i][1] || '').trim();
+      var dateIso = extractSheetDateIso_(expVals[i][0], expDisps[i][0], tz);
+      if (amt <= 0 && !desc && !dateIso) continue;
+      list.push({
+        kind: 'E',
+        sheetName: expSheet.getName(),
+        rowIndex: i + 2,
+        dateIso: dateIso || String(expDisps[i][0] || '').trim(),
+        desc: desc || '(Tanpa keterangan)',
+        cat: String(expDisps[i][2] || expVals[i][2] || 'Lainnya').trim() || 'Lainnya',
+        amt: amt
+      });
+    }
+  }
+
+  if (incSheet && incSheet.getLastRow() >= 2) {
+    var incCount = incSheet.getLastRow() - 1;
+    var incRange = incSheet.getRange(2, 1, incCount, 3);
+    var incVals = incRange.getValues();
+    var incDisps = incRange.getDisplayValues();
+    for (var j = 0; j < incVals.length; j++) {
+      var incAmt = extractSheetNumber_(incVals[j][2], incDisps[j][2]);
+      var incDesc = String(incDisps[j][1] || incVals[j][1] || '').trim();
+      var incIso = extractSheetDateIso_(incVals[j][0], incDisps[j][0], tz);
+      if (incAmt <= 0 && !incDesc && !incIso) continue;
+      list.push({
+        kind: 'I',
+        sheetName: incSheet.getName(),
+        rowIndex: j + 2,
+        dateIso: incIso || String(incDisps[j][0] || '').trim(),
+        desc: incDesc || '(Tanpa keterangan)',
+        cat: '',
+        amt: incAmt
+      });
+    }
+  }
+
+  list.sort(function(a, b) {
+    if (a.dateIso !== b.dateIso) return a.dateIso < b.dateIso ? 1 : -1;
+    if (a.rowIndex !== b.rowIndex) return b.rowIndex - a.rowIndex;
+    return a.kind < b.kind ? -1 : 1;
+  });
+  return list;
+}
+
+function readSingleSavedTx_(ss, kind, rowIndex) {
+  var sheetName = kind === 'I' ? 'input PEMASUKAN' : 'input PENGELUARAN';
+  var sheet = findSheet(ss, sheetName);
+  if (!sheet || rowIndex < 2 || rowIndex > sheet.getLastRow()) return null;
+  var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+  var colCount = kind === 'I' ? 3 : 4;
+  var range = sheet.getRange(rowIndex, 1, 1, colCount);
+  var vals = range.getValues()[0] || [];
+  var disps = range.getDisplayValues()[0] || [];
+  var dateIso = extractSheetDateIso_(vals[0], disps[0], tz);
+  var desc = String(disps[1] || vals[1] || '').trim();
+  var cat = kind === 'E' ? (String(disps[2] || vals[2] || '').trim() || 'Lainnya') : '';
+  var amt = extractSheetNumber_(vals[kind === 'E' ? 3 : 2], disps[kind === 'E' ? 3 : 2]);
+  if (amt <= 0 && !desc && !dateIso) return null;
+  return {
+    kind: kind,
+    sheet: sheet,
+    sheetName: sheet.getName(),
+    rowIndex: rowIndex,
+    dateIso: dateIso || String(disps[0] || '').trim(),
+    desc: desc,
+    cat: cat,
+    amt: amt
+  };
+}
+
+function makeTxTokenKey_(chatId, kind, rowIndex) {
+  return 'TG_TXTOK_' + String(chatId) + '_' + kind + '_' + String(rowIndex);
+}
+
+function saveTxSnapshotToken_(chatId, tx) {
+  var snap = { dateIso: tx.dateIso, desc: tx.desc, cat: tx.cat, amt: tx.amt };
+  CacheService.getScriptCache().put(makeTxTokenKey_(chatId, tx.kind, tx.rowIndex), JSON.stringify(snap), 600);
+}
+
+function verifyTxSnapshotMatches_(chatId, tx) {
+  var raw = CacheService.getScriptCache().get(makeTxTokenKey_(chatId, tx.kind, tx.rowIndex));
+  if (!raw) return false;
+  try {
+    var snap = JSON.parse(raw);
+    return snap.dateIso === tx.dateIso && snap.desc === tx.desc && snap.amt === tx.amt && snap.cat === tx.cat;
+  } catch (e) {
+    return false;
+  }
+}
+
+function buildTelegramMainMenuPayload_() {
+  var text = [
+    '📒 <b>BukuKas Sheets Bot</b>',
+    '',
+    'Anda bisa langsung mengirim catatan, bertanya soal data keuangan, atau mengelola transaksi lewat tombol di bawah:',
+    '',
+    '✍️ <b>Catat Transaksi (dengan Pratinjau & Edit):</b>',
+    '• <code>bakpao 3rb, ayam 2 @3rb</code>',
+    '• <code>gajian bulan ini 5jt</code>',
+    '',
+    '❓ <b>Tanya Data Keuangan (AI):</b>',
+    '• <code>pengeluaran hari ini berapa?</code>',
+    '• <code>bulan ini paling boros kategori apa?</code>',
+    '• <code>total jajan kopi bulan ini</code>'
+  ].join('\n');
+
+  var replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: '📊 Ringkasan Data', callback_data: 'm_sum:today' },
+        { text: '📋 Riwayat · Edit · Hapus', callback_data: 'tx_ls:all:0' }
+      ],
+      [
+        { text: '🏷 Daftar Kategori', callback_data: 'm_cat' },
+        { text: '❓ Panduan & Contoh', callback_data: 'm_help' }
+      ]
+    ]
+  };
+  return { text: text, replyMarkup: replyMarkup };
+}
+
+function buildTelegramSummaryPayload_(ss, mode) {
+  var m = mode || 'today';
+  var todayIso = getTzNowIso_(ss, 0);
+  var yestIso = getTzNowIso_(ss, -1);
+  var weekIso = getTzNowIso_(ss, -6);
+  var monthPrefix = todayIso.slice(0, 7);
+
+  var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+  var nowObj = new Date();
+  var prevMonthDate = new Date(nowObj.getFullYear(), nowObj.getMonth() - 1, 1);
+  var prevMonthPrefix = Utilities.formatDate(prevMonthDate, tz, 'yyyy-MM');
+
+  var allRows = readAllTelegramTxRows_(ss);
+  var totalExp = 0;
+  var totalInc = 0;
+  var expCount = 0;
+  var incCount = 0;
+  var catTotals = {};
+
+  for (var i = 0; i < allRows.length; i++) {
+    var row = allRows[i];
+    if (row.amt <= 0) continue;
+    var d = row.dateIso;
+    if (m === 'today' && d !== todayIso) continue;
+    if (m === 'yest' && d !== yestIso) continue;
+    if (m === 'week' && (d < weekIso || d > todayIso)) continue;
+    if (m === 'month' && d.slice(0, 7) !== monthPrefix) continue;
+    if (m === 'prevmo' && d.slice(0, 7) !== prevMonthPrefix) continue;
+
+    if (row.kind === 'I') {
+      totalInc += row.amt;
+      incCount += 1;
+    } else {
+      totalExp += row.amt;
+      expCount += 1;
+      catTotals[row.cat] = (catTotals[row.cat] || 0) + row.amt;
+    }
+  }
+
+  var titles = {
+    today: 'Ringkasan Hari Ini (' + todayIso + ')',
+    yest: 'Ringkasan Kemarin (' + yestIso + ')',
+    week: 'Ringkasan 7 Hari Terakhir',
+    month: 'Ringkasan Bulan Ini (' + monthPrefix + ')',
+    prevmo: 'Ringkasan Bulan Lalu (' + prevMonthPrefix + ')',
+    all: 'Ringkasan Saldo Keseluruhan'
+  };
+  var title = titles[m] || titles.today;
+  var net = totalInc - totalExp;
+  var out = [
+    '📊 <b>' + escapeTelegramHtml_(title) + '</b>',
+    '',
+    '🟢 Pemasukan (' + incCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(totalInc)) + '</b>',
+    '🔴 Pengeluaran (' + expCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(totalExp)) + '</b>',
+    '💰 Selisih / Saldo: <b>' + escapeTelegramHtml_(formatLogCurrency(net)) + '</b>'
+  ];
+
+  var catList = [];
+  for (var cKey in catTotals) {
+    if (Object.prototype.hasOwnProperty.call(catTotals, cKey)) {
+      catList.push({ name: cKey, total: catTotals[cKey] });
+    }
+  }
+  catList.sort(function(a, b) { return b.total - a.total; });
+  if (catList.length > 0) {
+    out.push('');
+    out.push('<b>Rincian Kategori Pengeluaran:</b>');
+    var limit = catList.length > 8 ? 8 : catList.length;
+    for (var c = 0; c < limit; c++) {
+      var pct = totalExp > 0 ? Math.round((catList[c].total / totalExp) * 100) : 0;
+      out.push('• ' + escapeTelegramHtml_(catList[c].name) + ': <b>' + escapeTelegramHtml_(formatLogCurrency(catList[c].total)) + '</b> (' + pct + '%)');
+    }
+  } else {
+    out.push('');
+    out.push('<i>Belum ada transaksi pada periode ini.</i>');
+  }
+
+  var lbl = function(key, textLabel) {
+    return (m === key ? '✓ ' : '') + textLabel;
+  };
+  var listFilter = m === 'today' ? 'today' : (m === 'month' ? 'month' : 'all');
+  var replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: lbl('today', 'Hari Ini'), callback_data: 'm_sum:today' },
+        { text: lbl('yest', 'Kemarin'), callback_data: 'm_sum:yest' },
+        { text: lbl('week', '7 Hari'), callback_data: 'm_sum:week' }
+      ],
+      [
+        { text: lbl('month', 'Bulan Ini'), callback_data: 'm_sum:month' },
+        { text: lbl('prevmo', 'Bln Lalu'), callback_data: 'm_sum:prevmo' },
+        { text: lbl('all', 'Semua'), callback_data: 'm_sum:all' }
+      ],
+      [
+        { text: '📋 Lihat & Edit Transaksi', callback_data: 'tx_ls:' + listFilter + ':0' },
+        { text: '🏠 Menu', callback_data: 'm_home' }
+      ]
+    ]
+  };
+  return { text: out.join('\n'), replyMarkup: replyMarkup };
+}
+
+function buildDraftPreviewPayload_(draftId, draft) {
+  var items = (draft && draft.items) || [];
+  var text = buildTelegramPreviewMessage_(items, draft && draft.usedApi);
+  var replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: '✅ Simpan (' + items.length + ')', callback_data: 'd_sv:' + draftId },
+        { text: '✏️ Edit', callback_data: 'd_ed:' + draftId },
+        { text: '❌ Batal', callback_data: 'd_cn:' + draftId }
+      ]
+    ]
+  };
+  return { text: text, replyMarkup: replyMarkup };
+}
+
+function buildDraftItemPickerPayload_(draftId, draft) {
+  var items = (draft && draft.items) || [];
+  var lines = ['✏️ <b>Pilih Item Pratinjau untuk Diedit</b>', ''];
+  var keyboard = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    var icon = it.type === 'pemasukan' ? '🟢' : '🔴';
+    lines.push((i + 1) + '. ' + icon + ' <b>' + escapeTelegramHtml_(it.description) + '</b> — ' + escapeTelegramHtml_(formatLogCurrency(it.amount)));
+    keyboard.push([
+      {
+        text: '✏️ #' + (i + 1) + ' ' + it.description.slice(0, 18) + ' (' + formatLogCurrency(it.amount) + ')',
+        callback_data: 'd_it:' + draftId + ':' + i
+      }
+    ]);
+  }
+  keyboard.push([{ text: '⬅️ Kembali ke Pratinjau', callback_data: 'd_bk:' + draftId }]);
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
+}
+
+function buildDraftItemEditorPayload_(draftId, draft, idx) {
+  var it = draft.items[idx];
+  var isInc = it.type === 'pemasukan';
+  var lines = [
+    '✏️ <b>Edit Item Pratinjau #' + (idx + 1) + '</b>',
+    '',
+    '• Tipe: <b>' + (isInc ? '🟢 Pemasukan' : '🔴 Pengeluaran') + '</b>',
+    '• Keterangan: <b>' + escapeTelegramHtml_(it.description) + '</b>',
+    '• Nominal: <b>' + escapeTelegramHtml_(formatLogCurrency(it.amount)) + '</b>',
+    '• Tanggal: <b>' + escapeTelegramHtml_(it.date) + '</b>'
+  ];
+  if (!isInc) {
+    lines.push('• Kategori: <b>' + escapeTelegramHtml_(it.category || 'Lainnya') + '</b>');
+  }
+  var row1 = [
+    { text: '💰 Nominal', callback_data: 'd_fn:' + draftId + ':' + idx + ':amt' },
+    { text: '📝 Keterangan', callback_data: 'd_fn:' + draftId + ':' + idx + ':dsc' }
+  ];
+  var row2 = isInc
+    ? [
+        { text: '📅 Tanggal', callback_data: 'd_fn:' + draftId + ':' + idx + ':dt' },
+        { text: '🔄 Jadikan Pengeluaran', callback_data: 'd_tp:' + draftId + ':' + idx }
+      ]
+    : [
+        { text: '🏷 Kategori', callback_data: 'd_fn:' + draftId + ':' + idx + ':cat' },
+        { text: '📅 Tanggal', callback_data: 'd_fn:' + draftId + ':' + idx + ':dt' }
+      ];
+  var row3 = isInc
+    ? [{ text: '🗑 Hapus Item', callback_data: 'd_rm:' + draftId + ':' + idx }]
+    : [
+        { text: '🔄 Jadikan Pemasukan', callback_data: 'd_tp:' + draftId + ':' + idx },
+        { text: '🗑 Hapus Item', callback_data: 'd_rm:' + draftId + ':' + idx }
+      ];
+  var keyboard = [row1, row2, row3];
+  if (draft.items.length > 1) {
+    keyboard.push([
+      { text: '📋 Pilih Item Lain', callback_data: 'd_ed:' + draftId },
+      { text: '⬅️ Pratinjau', callback_data: 'd_bk:' + draftId }
+    ]);
+  } else {
+    keyboard.push([{ text: '⬅️ Kembali ke Pratinjau', callback_data: 'd_bk:' + draftId }]);
+  }
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
+}
+
+function buildSavedTxListPayload_(ss, filter, page, keyword) {
+  var f = filter || 'all';
+  var p = Math.max(0, Number(page) || 0);
+  var kw = String(keyword || '').trim().toLowerCase();
+  var todayIso = getTzNowIso_(ss, 0);
+  var monthPrefix = todayIso.slice(0, 7);
+
+  var allRows = readAllTelegramTxRows_(ss);
+  var filtered = [];
+  for (var i = 0; i < allRows.length; i++) {
+    var r = allRows[i];
+    if (f === 'exp' && r.kind !== 'E') continue;
+    if (f === 'inc' && r.kind !== 'I') continue;
+    if (f === 'today' && r.dateIso !== todayIso) continue;
+    if (f === 'month' && r.dateIso.slice(0, 7) !== monthPrefix) continue;
+    if (kw) {
+      var hay = (r.desc + ' ' + r.cat + ' ' + r.dateIso).toLowerCase();
+      if (hay.indexOf(kw) === -1) continue;
+    }
+    filtered.push(r);
+  }
+
+  var pageSize = 6;
+  var totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  if (p >= totalPages) p = totalPages - 1;
+  var start = p * pageSize;
+  var slice = filtered.slice(start, start + pageSize);
+
+  var filterNames = {
+    all: 'Semua Transaksi',
+    exp: 'Pengeluaran',
+    inc: 'Pemasukan',
+    today: 'Hari Ini',
+    month: 'Bulan Ini'
+  };
+  var title = (filterNames[f] || 'Transaksi') + (kw ? ' · "' + kw + '"' : '');
+  var lines = [
+    '📋 <b>' + escapeTelegramHtml_(title) + '</b> (' + filtered.length + ' data)',
+    '<i>Ketuk tombol transaksi di bawah untuk Edit atau Hapus:</i>',
+    ''
+  ];
+
+  var keyboard = [];
+  if (slice.length === 0) {
+    lines.push('<i>Tidak ada transaksi yang cocok pada filter ini.</i>');
+  } else {
+    for (var k = 0; k < slice.length; k++) {
+      var tx = slice[k];
+      var num = start + k + 1;
+      var icon = tx.kind === 'I' ? '🟢' : '🔴';
+      var shortDate = tx.dateIso ? tx.dateIso.slice(5) : '';
+      lines.push(
+        '<b>' + num + '. ' + escapeTelegramHtml_(tx.desc) + '</b> · ' +
+        icon + ' <b>' + escapeTelegramHtml_(formatLogCurrency(tx.amt)) + '</b>\n' +
+        '   📅 ' + escapeTelegramHtml_(tx.dateIso) + (tx.kind === 'E' ? ' · 🏷 ' + escapeTelegramHtml_(tx.cat) : '')
+      );
+      keyboard.push([
+        {
+          text: num + '. ' + icon + ' ' + tx.desc.slice(0, 18) + ' · ' + formatLogCurrency(tx.amt) + (shortDate ? ' (' + shortDate + ')' : ''),
+          callback_data: 'tx_vw:' + tx.kind + ':' + tx.rowIndex + ':' + f + ':' + p
+        }
+      ]);
+    }
+  }
+
+  if (totalPages > 1) {
+    var navRow = [];
+    if (p > 0) navRow.push({ text: '⬅️ Sebelumnya', callback_data: 'tx_ls:' + f + ':' + (p - 1) });
+    navRow.push({ text: 'Hal ' + (p + 1) + '/' + totalPages, callback_data: 'tx_ls:' + f + ':' + p });
+    if (p + 1 < totalPages) navRow.push({ text: 'Berikutnya ➡️', callback_data: 'tx_ls:' + f + ':' + (p + 1) });
+    keyboard.push(navRow);
+  }
+
+  var fl = function(key, label) { return (f === key ? '✓ ' : '') + label; };
+  keyboard.push([
+    { text: fl('all', 'Semua'), callback_data: 'tx_ls:all:0' },
+    { text: fl('exp', 'Keluar'), callback_data: 'tx_ls:exp:0' },
+    { text: fl('inc', 'Masuk'), callback_data: 'tx_ls:inc:0' },
+    { text: fl('today', 'Hari Ini'), callback_data: 'tx_ls:today:0' }
+  ]);
+  keyboard.push([
+    { text: '📊 Ringkasan', callback_data: 'm_sum:month' },
+    { text: '🏠 Menu', callback_data: 'm_home' }
+  ]);
+
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: keyboard } };
+}
+
+function buildSavedTxDetailPayload_(chatId, tx, filter, page) {
+  saveTxSnapshotToken_(chatId, tx);
+  var isInc = tx.kind === 'I';
+  var lines = [
+    '🧾 <b>Detail Transaksi Tersimpan</b>',
+    '',
+    '• Tipe: <b>' + (isInc ? '🟢 Pemasukan' : '🔴 Pengeluaran') + '</b>',
+    '• Keterangan: <b>' + escapeTelegramHtml_(tx.desc || '(kosong)') + '</b>',
+    '• Nominal: <b>' + escapeTelegramHtml_(formatLogCurrency(tx.amt)) + '</b>',
+    '• Tanggal: <b>' + escapeTelegramHtml_(tx.dateIso) + '</b>'
+  ];
+  if (!isInc) {
+    lines.push('• Kategori: <b>' + escapeTelegramHtml_(tx.cat) + '</b>');
+  }
+  lines.push('• Lokasi Sheet: <code>' + escapeTelegramHtml_(tx.sheetName) + '</code> (Baris ' + tx.rowIndex + ')');
+
+  var baseSuffix = tx.kind + ':' + tx.rowIndex;
+  var backSuffix = (filter || 'all') + ':' + (page || 0);
+  var row1 = [
+    { text: '💰 Edit Nominal', callback_data: 'tx_ef:' + baseSuffix + ':amt:' + backSuffix },
+    { text: '📝 Edit Keterangan', callback_data: 'tx_ef:' + baseSuffix + ':dsc:' + backSuffix }
+  ];
+  var row2 = isInc
+    ? [{ text: '📅 Edit Tanggal', callback_data: 'tx_ef:' + baseSuffix + ':dt:' + backSuffix }]
+    : [
+        { text: '🏷 Edit Kategori', callback_data: 'tx_ef:' + baseSuffix + ':cat:' + backSuffix },
+        { text: '📅 Edit Tanggal', callback_data: 'tx_ef:' + baseSuffix + ':dt:' + backSuffix }
+      ];
+  var row3 = [
+    { text: '🗑 Hapus Transaksi', callback_data: 'tx_dl:' + baseSuffix + ':' + backSuffix },
+    { text: '⬅️ Kembali', callback_data: 'tx_ls:' + backSuffix }
+  ];
+
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: [row1, row2, row3] }
+  };
+}
+
+function buildCategoryButtonsGrid_(rules, prefixCallback, backCallback) {
+  var keyboard = [];
+  var row = [];
+  var limit = rules.length > 30 ? 30 : rules.length;
+  for (var i = 0; i < limit; i++) {
+    row.push({
+      text: rules[i].name.slice(0, 22),
+      callback_data: prefixCallback + ':' + i
+    });
+    if (row.length === 2) {
+      keyboard.push(row);
+      row = [];
+    }
+  }
+  if (row.length > 0) keyboard.push(row);
+  keyboard.push([{ text: '⬅️ Batal', callback_data: backCallback }]);
+  return { inline_keyboard: keyboard };
+}
+
+function isLikelyEditOrDeleteRequest_(text) {
+  return /^(?:edit|ubah|ganti|koreksi|revisi|hapus|delete)\b/i.test(String(text || '').trim());
+}
+
+function isLikelyQuestion_(text) {
+  var s = String(text || '').trim();
+  if (!s) return false;
+  if (/\?\s*$/.test(s)) return true;
+  if (/^(?:tanya|berapa|rekap|ringkasan|laporan|cek|lihat|tampilkan|cari|bandingkan|apakah|gimana|bagaimana|tolong\s+(?:cek|lihat|rekap|hitung|cari)|info|detail)\b/i.test(s)) {
+    return true;
+  }
+  if (/^(?:pengeluaran|pemasukan|saldo|total|transaksi)\b/i.test(s) && !/\b\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta)\b/i.test(s) && !/\b\d{3,}\b/.test(s)) {
+    return true;
+  }
+  return false;
+}
+
+function answerTelegramDataQuestion_(ss, questionText) {
+  var apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: 'GEMINI_API_KEY belum diatur di Script Properties.'
+    };
+  }
+
+  var todayIso = getTzNowIso_(ss, 0);
+  var yestIso = getTzNowIso_(ss, -1);
+  var weekIso = getTzNowIso_(ss, -6);
+  var monthPrefix = todayIso.slice(0, 7);
+  var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+  var nowObj = new Date();
+  var prevMonthDate = new Date(nowObj.getFullYear(), nowObj.getMonth() - 1, 1);
+  var prevMonthPrefix = Utilities.formatDate(prevMonthDate, tz, 'yyyy-MM');
+
+  var allRows = readAllTelegramTxRows_(ss);
+  var stats = {
+    todayDate: todayIso,
+    yesterdayDate: yestIso,
+    thisMonth: monthPrefix,
+    lastMonth: prevMonthPrefix,
+    today: { pengeluaran: 0, pemasukan: 0, countExp: 0, countInc: 0 },
+    yesterday: { pengeluaran: 0, pemasukan: 0, countExp: 0, countInc: 0 },
+    last7Days: { pengeluaran: 0, pemasukan: 0 },
+    thisMonthTotals: { pengeluaran: 0, pemasukan: 0, countExp: 0, countInc: 0 },
+    lastMonthTotals: { pengeluaran: 0, pemasukan: 0, countExp: 0, countInc: 0 },
+    allTime: { pengeluaran: 0, pemasukan: 0, saldoBersih: 0, totalRows: allRows.length },
+    thisMonthByCategory: {},
+    lastMonthByCategory: {},
+    todayByCategory: {}
+  };
+
+  var qTokens = String(questionText || '')
+    .toLowerCase()
+    .replace(/[^\w\s]/g, ' ')
+    .split(/\s+/)
+    .filter(function(w) { return w.length >= 3; });
+
+  var matchingRows = [];
+  var recentRows = [];
+
+  for (var i = 0; i < allRows.length; i++) {
+    var r = allRows[i];
+    if (r.amt <= 0) continue;
+    var d = r.dateIso;
+
+    if (r.kind === 'I') {
+      stats.allTime.pemasukan += r.amt;
+      if (d === todayIso) { stats.today.pemasukan += r.amt; stats.today.countInc += 1; }
+      if (d === yestIso) { stats.yesterday.pemasukan += r.amt; stats.yesterday.countInc += 1; }
+      if (d >= weekIso && d <= todayIso) stats.last7Days.pemasukan += r.amt;
+      if (d.slice(0, 7) === monthPrefix) { stats.thisMonthTotals.pemasukan += r.amt; stats.thisMonthTotals.countInc += 1; }
+      if (d.slice(0, 7) === prevMonthPrefix) { stats.lastMonthTotals.pemasukan += r.amt; stats.lastMonthTotals.countInc += 1; }
+    } else {
+      stats.allTime.pengeluaran += r.amt;
+      if (d === todayIso) {
+        stats.today.pengeluaran += r.amt;
+        stats.today.countExp += 1;
+        stats.todayByCategory[r.cat] = (stats.todayByCategory[r.cat] || 0) + r.amt;
+      }
+      if (d === yestIso) {
+        stats.yesterday.pengeluaran += r.amt;
+        stats.yesterday.countExp += 1;
+      }
+      if (d >= weekIso && d <= todayIso) stats.last7Days.pengeluaran += r.amt;
+      if (d.slice(0, 7) === monthPrefix) {
+        stats.thisMonthTotals.pengeluaran += r.amt;
+        stats.thisMonthTotals.countExp += 1;
+        stats.thisMonthByCategory[r.cat] = (stats.thisMonthByCategory[r.cat] || 0) + r.amt;
+      }
+      if (d.slice(0, 7) === prevMonthPrefix) {
+        stats.lastMonthTotals.pengeluaran += r.amt;
+        stats.lastMonthTotals.countExp += 1;
+        stats.lastMonthByCategory[r.cat] = (stats.lastMonthByCategory[r.cat] || 0) + r.amt;
+      }
+    }
+
+    var compact = [r.dateIso, r.kind === 'I' ? 'MASUK' : 'KELUAR', r.cat || '-', r.desc, r.amt];
+    if (recentRows.length < 30) {
+      recentRows.push(compact);
+    }
+    if (matchingRows.length < 40 && qTokens.length > 0) {
+      var hay = (r.desc + ' ' + r.cat + ' ' + r.dateIso).toLowerCase();
+      for (var t = 0; t < qTokens.length; t++) {
+        if (hay.indexOf(qTokens[t]) !== -1) {
+          matchingRows.push(compact);
+          break;
+        }
+      }
+    }
+  }
+  stats.allTime.saldoBersih = stats.allTime.pemasukan - stats.allTime.pengeluaran;
+
+  var sysInst = [
+    'Anda adalah asisten keuangan pribadi BukuKas Sheets yang ramah, ringkas, dan akurat.',
+    'Jawab pertanyaan user dalam bahasa Indonesia berdasarkan JSON ringkasan & daftar transaksi di prompt.',
+    'Gunakan angka yang PERSIS ada pada data ringkasan terhitung (jangan mengarang angka). Format nominal Rupiah dengan Rp dan pemisah ribuan titik (contoh: Rp150.000).',
+    'Jangan gunakan tag HTML atau Markdown; tulis teks biasa yang rapi dengan baris baru dan bullet • seperlunya.'
+  ].join('\n');
+
+  var prompt = [
+    'Pertanyaan user: ' + questionText,
+    '',
+    'Ringkasan Terhitung:',
+    JSON.stringify(stats),
+    '',
+    'Transaksi Cocok Kata Kunci (format: [tanggal, tipe, kategori, keterangan, nominal]):',
+    JSON.stringify(matchingRows),
+    '',
+    '30 Transaksi Terbaru:',
+    JSON.stringify(recentRows)
+  ].join('\n');
+
+  var schema = {
+    type: 'OBJECT',
+    properties: {
+      answer: { type: 'STRING' }
+    },
+    required: ['answer']
+  };
+
+  var aiRes = callFastGeminiJson(
+    apiKey,
+    sysInst,
+    [{ role: 'user', parts: [{ text: prompt }] }],
+    schema,
+    1024,
+    true
+  );
+  if (!aiRes.ok) {
+    return { ok: false, error: aiRes.error };
+  }
+  var ans = String((aiRes.parsed && aiRes.parsed.answer) || '').trim();
+  if (!ans) {
+    return { ok: false, error: 'AI tidak mengembalikan jawaban.' };
+  }
+  return { ok: true, answer: ans, usedApi: aiRes.usedApi || '' };
+}
+
+function renderInteractivePayload_(botToken, chatId, messageId, payloadObj) {
+  if (messageId) {
+    var editRes = editTelegramMessage_(botToken, chatId, messageId, payloadObj.text, payloadObj.replyMarkup);
+    if (editRes.ok) return editRes;
+  }
+  return sendTelegramMessage_(botToken, chatId, payloadObj.text, payloadObj.replyMarkup);
+}
+
+function answerCqSafe_(botToken, cqId, text, showAlert) {
+  var p = { callback_query_id: cqId };
+  if (text) p.text = text;
+  if (showAlert) p.show_alert = true;
+  callTelegramApi_(botToken, 'answerCallbackQuery', p);
+}
+
+function handleTelegramCallbackQuery_(botToken, cq) {
+  var cqId = cq.id;
+  var msg = cq.message || {};
+  var chatId = String((msg.chat && msg.chat.id) || (cq.from && cq.from.id) || '').trim();
+  var messageId = msg.message_id;
+  var dataStr = String(cq.data || '').trim();
+
+  if (!isTelegramChatAuthorized_(chatId)) {
+    answerCqSafe_(botToken, cqId, 'Chat ID tidak diizinkan.', true);
+    return;
+  }
+
+  clearTelegramChatState_(chatId);
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    answerCqSafe_(botToken, cqId, 'Spreadsheet tidak terhubung.', true);
+    return;
+  }
+
+  var parts = dataStr.split(':');
+  var op = parts[0];
+
+  if (op === 'm_home') {
+    answerCqSafe_(botToken, cqId, '');
+    renderInteractivePayload_(botToken, chatId, messageId, buildTelegramMainMenuPayload_());
+    return;
+  }
+
+  if (op === 'm_sum') {
+    answerCqSafe_(botToken, cqId, '');
+    renderInteractivePayload_(botToken, chatId, messageId, buildTelegramSummaryPayload_(ss, parts[1] || 'today'));
+    return;
+  }
+
+  if (op === 'm_cat') {
+    answerCqSafe_(botToken, cqId, '');
+    var rulesList = readCategoryRulesFromSheet_(ss);
+    var catLines = ['🏷 <b>Daftar Kategori (Sheet KATEGORI)</b>', ''];
+    if (rulesList.length === 0) {
+      catLines.push('<i>Belum ada kategori di sheet KATEGORI.</i>');
+    } else {
+      for (var cIdx = 0; cIdx < rulesList.length; cIdx++) {
+        var gsuf = rulesList[cIdx].guide ? ' — <i>' + escapeTelegramHtml_(rulesList[cIdx].guide.slice(0, 70)) + '</i>' : '';
+        catLines.push((cIdx + 1) + '. <b>' + escapeTelegramHtml_(rulesList[cIdx].name) + '</b>' + gsuf);
+      }
+    }
+    renderInteractivePayload_(botToken, chatId, messageId, {
+      text: catLines.join('\n'),
+      replyMarkup: {
+        inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:month' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+      }
+    });
+    return;
+  }
+
+  if (op === 'm_help') {
+    answerCqSafe_(botToken, cqId, '');
+    renderInteractivePayload_(botToken, chatId, messageId, {
+      text: '❓ <b>Panduan BukuKas Bot</b>\n\n1. <b>Catat Transaksi</b>: Ketik langsung seperti <code>bakpao 3rb, ayam 2 @3rb</code>. Bot tampilkan Pratinjau yang bisa diedit dulu sebelum Simpan.\n2. <b>Edit / Hapus Tersimpan</b>: Ketik /riwayat atau ketuk tombol <b>Riwayat · Edit · Hapus</b>.\n3. <b>Tanya Data (AI)</b>: Tanyakan langsung, misal <code>berapa pengeluaran makan bulan ini?</code> atau <code>cek saldo</code>.',
+      replyMarkup: {
+        inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:today' }, { text: '📋 Riwayat', callback_data: 'tx_ls:all:0' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+      }
+    });
+    return;
+  }
+
+  if (op === 'st_cancel') {
+    answerCqSafe_(botToken, cqId, 'Input dibatalkan.');
+    renderInteractivePayload_(botToken, chatId, messageId, buildTelegramMainMenuPayload_());
+    return;
+  }
+
+  if (op === 'tx_ls') {
+    answerCqSafe_(botToken, cqId, '');
+    CacheService.getScriptCache().remove('TG_SEARCH_' + chatId);
+    renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxListPayload_(ss, parts[1] || 'all', Number(parts[2]) || 0, ''));
+    return;
+  }
+
+  if (op === 'tx_vw' || op === 'tx_ef' || op === 'tx_sc' || op === 'tx_sd' || op === 'tx_dl' || op === 'tx_dc') {
+    var txKind = parts[1];
+    var txRow = Number(parts[2]);
+    if ((txKind !== 'E' && txKind !== 'I') || !isFinite(txRow) || txRow < 2) {
+      answerCqSafe_(botToken, cqId, 'Transaksi tidak valid.', true);
+      return;
+    }
+
+    if (op === 'tx_vw') {
+      var viewTx = readSingleSavedTx_(ss, txKind, txRow);
+      if (!viewTx) {
+        answerCqSafe_(botToken, cqId, 'Baris transaksi tidak ditemukan atau sudah dihapus.', true);
+        renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxListPayload_(ss, parts[3] || 'all', Number(parts[4]) || 0, ''));
+        return;
+      }
+      answerCqSafe_(botToken, cqId, '');
+      renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxDetailPayload_(chatId, viewTx, parts[3] || 'all', Number(parts[4]) || 0));
+      return;
+    }
+
+    if (op === 'tx_ef') {
+      var efField = parts[3];
+      var efFilter = parts[4] || 'all';
+      var efPage = Number(parts[5]) || 0;
+      var efTx = readSingleSavedTx_(ss, txKind, txRow);
+      if (!efTx) {
+        answerCqSafe_(botToken, cqId, 'Transaksi tidak ditemukan.', true);
+        return;
+      }
+      saveTxSnapshotToken_(chatId, efTx);
+
+      if (efField === 'cat' && txKind === 'E') {
+        answerCqSafe_(botToken, cqId, '');
+        var catRules = readCategoryRulesFromSheet_(ss);
+        if (catRules.length === 0) {
+          answerCqSafe_(botToken, cqId, 'Daftar kategori kosong.', true);
+          return;
+        }
+        renderInteractivePayload_(botToken, chatId, messageId, {
+          text: '🏷 <b>Pilih Kategori Baru</b> untuk <i>' + escapeTelegramHtml_(efTx.desc) + '</i>:',
+          replyMarkup: buildCategoryButtonsGrid_(catRules, 'tx_sc:' + txKind + ':' + txRow + ':' + efFilter + ':' + efPage, 'tx_vw:' + txKind + ':' + txRow + ':' + efFilter + ':' + efPage)
+        });
+        return;
+      }
+
+      if (efField === 'dt') {
+        setTelegramChatState_(chatId, {
+          mode: 'edit_saved',
+          kind: txKind,
+          rowIndex: txRow,
+          field: 'dt',
+          filter: efFilter,
+          page: efPage,
+          messageId: messageId
+        });
+        answerCqSafe_(botToken, cqId, '');
+        renderInteractivePayload_(botToken, chatId, messageId, {
+          text: '📅 <b>Ubah Tanggal</b> untuk <i>' + escapeTelegramHtml_(efTx.desc) + '</i>\n\nKetuk tanggal cepat atau ketik tanggal baru (contoh: <code>2026-12-08</code> atau <code>08/12/2026</code>):',
+          replyMarkup: {
+            inline_keyboard: [
+              [
+                { text: '📅 Hari Ini', callback_data: 'tx_sd:' + txKind + ':' + txRow + ':0:' + efFilter + ':' + efPage },
+                { text: '🗓 Kemarin', callback_data: 'tx_sd:' + txKind + ':' + txRow + ':-1:' + efFilter + ':' + efPage }
+              ],
+              [{ text: '⬅️ Batal', callback_data: 'tx_vw:' + txKind + ':' + txRow + ':' + efFilter + ':' + efPage }]
+            ]
+          }
+        });
+        return;
+      }
+
+      var fieldPrompt = efField === 'amt'
+        ? '💰 <b>Edit Nominal</b> (saat ini: <b>' + escapeTelegramHtml_(formatLogCurrency(efTx.amt)) + '</b>)\n\nKetik nominal baru (contoh: <code>15rb</code> atau <code>25000</code>):'
+        : '📝 <b>Edit Keterangan</b> (saat ini: <i>' + escapeTelegramHtml_(efTx.desc) + '</i>)\n\nKetik keterangan baru:';
+      setTelegramChatState_(chatId, {
+        mode: 'edit_saved',
+        kind: txKind,
+        rowIndex: txRow,
+        field: efField,
+        filter: efFilter,
+        page: efPage,
+        messageId: messageId
+      });
+      answerCqSafe_(botToken, cqId, '');
+      renderInteractivePayload_(botToken, chatId, messageId, {
+        text: fieldPrompt,
+        replyMarkup: {
+          inline_keyboard: [[{ text: '⬅️ Batal', callback_data: 'tx_vw:' + txKind + ':' + txRow + ':' + efFilter + ':' + efPage }]]
+        }
+      });
+      return;
+    }
+
+    if (op === 'tx_sc' || op === 'tx_sd') {
+      var modFilter = op === 'tx_sc' ? (parts[3] || 'all') : (parts[4] || 'all');
+      var modPage = op === 'tx_sc' ? (Number(parts[4]) || 0) : (Number(parts[5]) || 0);
+      var modLock = LockService.getScriptLock();
+      try { modLock.waitLock(5000); } catch (eLock) { answerCqSafe_(botToken, cqId, 'Sibuk, coba lagi.'); return; }
+      try {
+        var modTx = readSingleSavedTx_(ss, txKind, txRow);
+        if (!modTx || !verifyTxSnapshotMatches_(chatId, modTx)) {
+          answerCqSafe_(botToken, cqId, 'Data transaksi sudah berubah/bergeser. Daftar dimuat ulang.', true);
+          renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxListPayload_(ss, modFilter, modPage, ''));
+          return;
+        }
+        var oldSnap = formatTxLogSnapshot(txKind === 'E', modTx.dateIso, modTx.desc, modTx.cat, modTx.amt);
+        var nextDate = modTx.dateIso;
+        var nextCat = modTx.cat;
+        var diffLabel = '';
+        if (op === 'tx_sc') {
+          var catIdx = Number(parts[5]);
+          var catList = readCategoryRulesFromSheet_(ss);
+          if (!catList[catIdx]) {
+            answerCqSafe_(botToken, cqId, 'Kategori tidak ditemukan.', true);
+            return;
+          }
+          nextCat = catList[catIdx].name;
+          diffLabel = 'Kategori: "' + modTx.cat + '" -> "' + nextCat + '"';
+        } else {
+          nextDate = getTzNowIso_(ss, Number(parts[3]) || 0);
+          diffLabel = 'Tanggal: ' + modTx.dateIso + ' -> ' + nextDate;
+        }
+
+        var rowArr = txKind === 'E' ? [nextDate, modTx.desc, nextCat, modTx.amt] : [nextDate, modTx.desc, modTx.amt];
+        var parsedVals = parseRowValues(rowArr, txKind === 'E');
+        modTx.sheet.getRange(txRow, 1, 1, parsedVals.length).setValues([parsedVals]);
+        appendLogDataEntries(ss, [{
+          action: 'Edit Transaksi',
+          sheetTarget: modTx.sheetName,
+          rowTarget: 'Baris ' + txRow,
+          previousData: oldSnap,
+          newData: formatTxLogSnapshot(txKind === 'E', nextDate, modTx.desc, nextCat, modTx.amt),
+          summary: diffLabel,
+          statusSource: 'Berhasil · Bot Telegram'
+        }]);
+        answerCqSafe_(botToken, cqId, 'Perubahan disimpan!');
+        var refreshedTx = readSingleSavedTx_(ss, txKind, txRow);
+        if (refreshedTx) {
+          renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxDetailPayload_(chatId, refreshedTx, modFilter, modPage));
+        }
+      } finally {
+        modLock.releaseLock();
+      }
+      return;
+    }
+
+    if (op === 'tx_dl') {
+      var dlFilter = parts[3] || 'all';
+      var dlPage = Number(parts[4]) || 0;
+      var dlTx = readSingleSavedTx_(ss, txKind, txRow);
+      if (!dlTx) {
+        answerCqSafe_(botToken, cqId, 'Transaksi sudah tidak ada.', true);
+        return;
+      }
+      saveTxSnapshotToken_(chatId, dlTx);
+      answerCqSafe_(botToken, cqId, '');
+      renderInteractivePayload_(botToken, chatId, messageId, {
+        text: '⚠️ <b>Konfirmasi Hapus Transaksi</b>\n\nYakin ingin menghapus transaksi ini secara permanen dari Google Sheets?\n\n• <b>' + escapeTelegramHtml_(dlTx.desc) + '</b>\n• Nominal: <b>' + escapeTelegramHtml_(formatLogCurrency(dlTx.amt)) + '</b>\n• Tanggal: ' + escapeTelegramHtml_(dlTx.dateIso),
+        replyMarkup: {
+          inline_keyboard: [
+            [
+              { text: '✅ Ya, Hapus Permanen', callback_data: 'tx_dc:' + txKind + ':' + txRow + ':' + dlFilter + ':' + dlPage },
+              { text: '⬅️ Batal', callback_data: 'tx_vw:' + txKind + ':' + txRow + ':' + dlFilter + ':' + dlPage }
+            ]
+          ]
+        }
+      });
+      return;
+    }
+
+    if (op === 'tx_dc') {
+      var dcFilter = parts[3] || 'all';
+      var dcPage = Number(parts[4]) || 0;
+      var delLock = LockService.getScriptLock();
+      try { delLock.waitLock(5000); } catch (eLockDel) { answerCqSafe_(botToken, cqId, 'Sibuk, coba lagi.'); return; }
+      try {
+        var delTx = readSingleSavedTx_(ss, txKind, txRow);
+        if (!delTx || !verifyTxSnapshotMatches_(chatId, delTx)) {
+          answerCqSafe_(botToken, cqId, 'Baris transaksi telah bergeser/berubah. Daftar dimuat ulang.', true);
+          renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxListPayload_(ss, dcFilter, dcPage, ''));
+          return;
+        }
+        delTx.sheet.deleteRow(txRow);
+        CacheService.getScriptCache().remove(makeTxTokenKey_(chatId, txKind, txRow));
+        appendLogDataEntries(ss, [{
+          action: 'Hapus Transaksi',
+          sheetTarget: delTx.sheetName,
+          rowTarget: 'Baris ' + txRow,
+          previousData: formatTxLogSnapshot(txKind === 'E', delTx.dateIso, delTx.desc, delTx.cat, delTx.amt),
+          newData: '(dihapus)',
+          summary: 'Menghapus transaksi ' + (txKind === 'E' ? 'pengeluaran' : 'pemasukan') + ' (' + delTx.desc + ' · ' + formatLogCurrency(delTx.amt) + ')',
+          statusSource: 'Berhasil · Bot Telegram'
+        }]);
+        answerCqSafe_(botToken, cqId, 'Transaksi dihapus!');
+        renderInteractivePayload_(botToken, chatId, messageId, {
+          text: '🗑 <b>Transaksi Berhasil Dihapus</b>\n\n• <b>' + escapeTelegramHtml_(delTx.desc) + '</b> (' + escapeTelegramHtml_(formatLogCurrency(delTx.amt)) + ') telah dihapus dari <code>' + escapeTelegramHtml_(delTx.sheetName) + '</code>.',
+          replyMarkup: {
+            inline_keyboard: [[
+              { text: '📋 Lihat Riwayat', callback_data: 'tx_ls:' + dcFilter + ':' + dcPage },
+              { text: '🏠 Menu', callback_data: 'm_home' }
+            ]]
+          }
+        });
+      } finally {
+        delLock.releaseLock();
+      }
+      return;
+    }
+  }
+
+  // Legacy + new Draft Preview callbacks
+  var mappedOp = op === 'tg_save' ? 'd_sv' : (op === 'tg_cancel' ? 'd_cn' : op);
+  var draftId = parts[1];
+  if (!/^(d_sv|d_cn|d_ed|d_bk|d_it|d_rm|d_tp|d_fn|d_sc|d_sd)$/.test(mappedOp) || !/^[A-Za-z0-9_-]{6,40}$/.test(draftId || '')) {
+    answerCqSafe_(botToken, cqId, 'Aksi tombol tidak dikenali.');
+    return;
+  }
+
+  var draftLock = LockService.getScriptLock();
+  try {
+    draftLock.waitLock(5000);
+  } catch (lockErr) {
+    answerCqSafe_(botToken, cqId, 'Sedang diproses, tunggu sebentar...');
+    return;
+  }
+
+  var cache = CacheService.getScriptCache();
+  var cacheKey = 'TG_DRAFT_' + draftId;
+  var draft = null;
+  var shouldCommitSave = false;
+
+  try {
+    var rawDraft = cache.get(cacheKey);
+    if (!rawDraft) {
+      answerCqSafe_(botToken, cqId, 'Pratinjau sudah kedaluwarsa atau sudah diproses.', true);
+      if (chatId && messageId) {
+        callTelegramApi_(botToken, 'editMessageReplyMarkup', {
+          chat_id: chatId,
+          message_id: messageId,
+          reply_markup: { inline_keyboard: [] }
+        });
+      }
+      return;
+    }
+    try {
+      draft = JSON.parse(rawDraft);
+    } catch (parseErr) {
+      draft = null;
+    }
+    if (!draft || String(draft.chatId || '') !== chatId || !Array.isArray(draft.items) || draft.items.length === 0) {
+      answerCqSafe_(botToken, cqId, 'Data pratinjau tidak valid atau bukan milik chat ini.', true);
+      return;
+    }
+
+    if (mappedOp === 'd_sv' || mappedOp === 'd_cn') {
+      cache.remove(cacheKey);
+      shouldCommitSave = mappedOp === 'd_sv';
+    } else if (mappedOp === 'd_bk') {
+      answerCqSafe_(botToken, cqId, '');
+      renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
+      return;
+    } else if (mappedOp === 'd_ed') {
+      answerCqSafe_(botToken, cqId, '');
+      if (draft.items.length === 1) {
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftItemEditorPayload_(draftId, draft, 0));
+      } else {
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftItemPickerPayload_(draftId, draft));
+      }
+      return;
+    } else {
+      var itemIdx = Number(parts[2]);
+      if (!isFinite(itemIdx) || itemIdx < 0 || itemIdx >= draft.items.length) {
+        answerCqSafe_(botToken, cqId, 'Item pratinjau tidak ditemukan.');
+        return;
+      }
+
+      if (mappedOp === 'd_it') {
+        answerCqSafe_(botToken, cqId, '');
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftItemEditorPayload_(draftId, draft, itemIdx));
+        return;
+      }
+
+      if (mappedOp === 'd_rm') {
+        draft.items.splice(itemIdx, 1);
+        if (draft.items.length === 0) {
+          cache.remove(cacheKey);
+          answerCqSafe_(botToken, cqId, 'Semua item dihapus. Pratinjau dibatalkan.');
+          editTelegramMessage_(botToken, chatId, messageId, '❌ <b>Pratinjau Dibatalkan</b>\n\nSemua item telah dihapus.', { inline_keyboard: [] });
+          return;
+        }
+        cache.put(cacheKey, JSON.stringify(draft), 900);
+        answerCqSafe_(botToken, cqId, 'Item dihapus dari pratinjau.');
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
+        return;
+      }
+
+      if (mappedOp === 'd_tp') {
+        var tgtItem = draft.items[itemIdx];
+        if (tgtItem.type === 'pemasukan') {
+          tgtItem.type = 'pengeluaran';
+          var dRules = readCategoryRulesFromSheet_(ss);
+          tgtItem.category = (dRules[0] && dRules[0].name) || 'Lainnya';
+        } else {
+          tgtItem.type = 'pemasukan';
+          tgtItem.category = '';
+        }
+        cache.put(cacheKey, JSON.stringify(draft), 900);
+        answerCqSafe_(botToken, cqId, 'Tipe transaksi diubah.');
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftItemEditorPayload_(draftId, draft, itemIdx));
+        return;
+      }
+
+      if (mappedOp === 'd_sc') {
+        var dCatIdx = Number(parts[3]);
+        var dCatRules = readCategoryRulesFromSheet_(ss);
+        if (!dCatRules[dCatIdx]) {
+          answerCqSafe_(botToken, cqId, 'Kategori tidak ditemukan.');
+          return;
+        }
+        draft.items[itemIdx].category = dCatRules[dCatIdx].name;
+        cache.put(cacheKey, JSON.stringify(draft), 900);
+        answerCqSafe_(botToken, cqId, 'Kategori diubah ke ' + dCatRules[dCatIdx].name);
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
+        return;
+      }
+
+      if (mappedOp === 'd_sd') {
+        var offDays = Number(parts[3]) || 0;
+        draft.items[itemIdx].date = getTzNowIso_(ss, offDays);
+        cache.put(cacheKey, JSON.stringify(draft), 900);
+        answerCqSafe_(botToken, cqId, 'Tanggal diubah ke ' + draft.items[itemIdx].date);
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
+        return;
+      }
+
+      if (mappedOp === 'd_fn') {
+        var dField = parts[3];
+        if (dField === 'cat') {
+          var dCatList = readCategoryRulesFromSheet_(ss);
+          answerCqSafe_(botToken, cqId, '');
+          renderInteractivePayload_(botToken, chatId, messageId, {
+            text: '🏷 <b>Pilih Kategori</b> untuk <i>' + escapeTelegramHtml_(draft.items[itemIdx].description) + '</i>:',
+            replyMarkup: buildCategoryButtonsGrid_(dCatList, 'd_sc:' + draftId + ':' + itemIdx, 'd_it:' + draftId + ':' + itemIdx)
+          });
+          return;
+        }
+        setTelegramChatState_(chatId, {
+          mode: 'edit_draft',
+          draftId: draftId,
+          itemIndex: itemIdx,
+          field: dField,
+          messageId: messageId
+        });
+        answerCqSafe_(botToken, cqId, '');
+        if (dField === 'dt') {
+          renderInteractivePayload_(botToken, chatId, messageId, {
+            text: '📅 <b>Ubah Tanggal Item #' + (itemIdx + 1) + '</b>\n\nPilih cepat atau ketik tanggal baru (contoh: <code>2026-12-08</code> atau <code>08/12/2026</code>):',
+            replyMarkup: {
+              inline_keyboard: [
+                [
+                  { text: '📅 Hari Ini', callback_data: 'd_sd:' + draftId + ':' + itemIdx + ':0' },
+                  { text: '🗓 Kemarin', callback_data: 'd_sd:' + draftId + ':' + itemIdx + ':-1' }
+                ],
+                [{ text: '⬅️ Batal', callback_data: 'd_it:' + draftId + ':' + itemIdx }]
+              ]
+            }
+          });
+          return;
+        }
+        var dPromptText = dField === 'amt'
+          ? '💰 <b>Ubah Nominal Item #' + (itemIdx + 1) + '</b> (saat ini: <b>' + escapeTelegramHtml_(formatLogCurrency(draft.items[itemIdx].amount)) + '</b>)\n\nKetik nominal baru (contoh: <code>15rb</code> atau <code>25000</code>):'
+          : '📝 <b>Ubah Keterangan Item #' + (itemIdx + 1) + '</b> (saat ini: <i>' + escapeTelegramHtml_(draft.items[itemIdx].description) + '</i>)\n\nKetik keterangan baru:';
+        renderInteractivePayload_(botToken, chatId, messageId, {
+          text: dPromptText,
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Batal', callback_data: 'd_it:' + draftId + ':' + itemIdx }]] }
+        });
+        return;
+      }
+    }
+  } finally {
+    draftLock.releaseLock();
+  }
+
+  if (!shouldCommitSave) {
+    answerCqSafe_(botToken, cqId, 'Pratinjau dibatalkan.');
+    if (chatId && messageId) {
+      editTelegramMessage_(
+        botToken,
+        chatId,
+        messageId,
+        '❌ <b>Dibatalkan</b>\n\nPratinjau transaksi dibatalkan dan tidak disimpan ke Google Sheets.',
+        { inline_keyboard: [] }
+      );
+    }
+    return;
+  }
+
+  try {
+    var expenseRows = [];
+    var incomeRows = [];
+    for (var idxSave = 0; idxSave < draft.items.length; idxSave++) {
+      var itSave = draft.items[idxSave];
+      if (itSave.type === 'pemasukan') {
+        incomeRows.push([itSave.date, itSave.description, itSave.amount]);
+      } else {
+        expenseRows.push([itSave.date, itSave.description, itSave.category || 'Lainnya', itSave.amount]);
+      }
+    }
+
+    var tgSaveSource = formatChannelAiSource_('Bot Telegram', draft.usedApi);
+    if (expenseRows.length > 0) {
+      appendTransactionsToSheet_(ss, 'input PENGELUARAN', expenseRows, true, tgSaveSource);
+    }
+    if (incomeRows.length > 0) {
+      appendTransactionsToSheet_(ss, 'input PEMASUKAN', incomeRows, false, tgSaveSource);
+    }
+
+    answerCqSafe_(botToken, cqId, 'Berhasil disimpan ke Google Sheets!');
+    if (chatId && messageId) {
+      editTelegramMessage_(
+        botToken,
+        chatId,
+        messageId,
+        buildTelegramSavedMessage_(draft.items),
+        {
+          inline_keyboard: [[
+            { text: '📊 Ringkasan Hari Ini', callback_data: 'm_sum:today' },
+            { text: '📋 Riwayat', callback_data: 'tx_ls:all:0' }
+          ]]
+        }
+      );
+    }
+  } catch (saveErr) {
+    answerCqSafe_(botToken, cqId, 'Gagal menyimpan ke Sheet. Coba catat ulang.', true);
+    sendTelegramMessage_(
+      botToken,
+      chatId,
+      '⚠️ <b>Gagal Menyimpan ke Sheet</b>\n\n' + escapeTelegramHtml_(String((saveErr && saveErr.message) || saveErr))
+    );
+  }
+}
+
+function handleTelegramStateInput_(botToken, chatId, ss, rawText, state) {
+  if (/^(batal|cancel)$/i.test(rawText)) {
+    clearTelegramChatState_(chatId);
+    sendTelegramMessage_(botToken, chatId, 'Input edit dibatalkan.', buildTelegramMainMenuPayload_().replyMarkup);
+    return;
+  }
+
+  if (state.mode === 'edit_draft') {
+    var cache = CacheService.getScriptCache();
+    var cKey = 'TG_DRAFT_' + state.draftId;
+    var rawDraft = cache.get(cKey);
+    if (!rawDraft) {
+      clearTelegramChatState_(chatId);
+      sendTelegramMessage_(botToken, chatId, '⚠️ Pratinjau sudah kedaluwarsa. Silakan kirim ulang catatan transaksi Anda.');
+      return;
+    }
+    var draft = JSON.parse(rawDraft);
+    var item = draft && draft.items && draft.items[state.itemIndex];
+    if (!item) {
+      clearTelegramChatState_(chatId);
+      sendTelegramMessage_(botToken, chatId, '⚠️ Item pratinjau tidak ditemukan.');
+      return;
+    }
+    if (state.field === 'amt') {
+      var parsedAmt = parseIndonesianAmountInput_(rawText);
+      if (parsedAmt <= 0) {
+        sendTelegramMessage_(botToken, chatId, '⚠️ Nominal tidak valid. Ketik angka misal <code>15rb</code> atau <code>25000</code> (atau ketik <code>batal</code>).');
+        return;
+      }
+      item.amount = parsedAmt;
+    } else if (state.field === 'dsc') {
+      var cleanDsc = rawText.slice(0, 200).trim();
+      if (!cleanDsc) {
+        sendTelegramMessage_(botToken, chatId, '⚠️ Keterangan tidak boleh kosong.');
+        return;
+      }
+      item.description = cleanDsc;
+    } else if (state.field === 'dt') {
+      var parsedDt = parseIndonesianDateInput_(rawText, ss);
+      if (!parsedDt) {
+        sendTelegramMessage_(botToken, chatId, '⚠️ Format tanggal tidak dikenali. Gunakan <code>YYYY-MM-DD</code> atau <code>DD/MM/YYYY</code> (contoh: <code>2026-12-09</code>).');
+        return;
+      }
+      item.date = parsedDt;
+    }
+    clearTelegramChatState_(chatId);
+    cache.put(cKey, JSON.stringify(draft), 900);
+    var previewObj = buildDraftPreviewPayload_(state.draftId, draft);
+    sendTelegramMessage_(botToken, chatId, previewObj.text, previewObj.replyMarkup);
+    return;
+  }
+
+  if (state.mode === 'edit_saved') {
+    var lock = LockService.getScriptLock();
+    try { lock.waitLock(5000); } catch (eLock) {
+      sendTelegramMessage_(botToken, chatId, '⚠️ Server sedang sibuk, kirim ulang nilai edit Anda.');
+      return;
+    }
+    try {
+      var tx = readSingleSavedTx_(ss, state.kind, state.rowIndex);
+      if (!tx || !verifyTxSnapshotMatches_(chatId, tx)) {
+        clearTelegramChatState_(chatId);
+        sendTelegramMessage_(botToken, chatId, '⚠️ Baris transaksi telah berubah/bergeser di Sheet. Buka ulang /riwayat.');
+        return;
+      }
+      var nextDate = tx.dateIso;
+      var nextDesc = tx.desc;
+      var nextAmt = tx.amt;
+      var diffText = '';
+
+      if (state.field === 'amt') {
+        var newAmt = parseIndonesianAmountInput_(rawText);
+        if (newAmt <= 0) {
+          sendTelegramMessage_(botToken, chatId, '⚠️ Nominal tidak valid. Ketik angka misal <code>15rb</code> atau <code>25000</code>.');
+          return;
+        }
+        nextAmt = newAmt;
+        diffText = 'Nominal: ' + formatLogCurrency(tx.amt) + ' -> ' + formatLogCurrency(nextAmt);
+      } else if (state.field === 'dsc') {
+        var newDesc = rawText.slice(0, 200).trim();
+        if (!newDesc) {
+          sendTelegramMessage_(botToken, chatId, '⚠️ Keterangan tidak boleh kosong.');
+          return;
+        }
+        nextDesc = newDesc;
+        diffText = 'Keterangan: "' + tx.desc + '" -> "' + nextDesc + '"';
+      } else if (state.field === 'dt') {
+        var newDt = parseIndonesianDateInput_(rawText, ss);
+        if (!newDt) {
+          sendTelegramMessage_(botToken, chatId, '⚠️ Format tanggal tidak dikenali. Gunakan <code>YYYY-MM-DD</code> atau <code>DD/MM/YYYY</code>.');
+          return;
+        }
+        nextDate = newDt;
+        diffText = 'Tanggal: ' + tx.dateIso + ' -> ' + nextDate;
+      }
+
+      clearTelegramChatState_(chatId);
+      var oldSnap = formatTxLogSnapshot(tx.kind === 'E', tx.dateIso, tx.desc, tx.cat, tx.amt);
+      var rowArr = tx.kind === 'E' ? [nextDate, nextDesc, tx.cat, nextAmt] : [nextDate, nextDesc, nextAmt];
+      var parsedVals = parseRowValues(rowArr, tx.kind === 'E');
+      tx.sheet.getRange(tx.rowIndex, 1, 1, parsedVals.length).setValues([parsedVals]);
+      appendLogDataEntries(ss, [{
+        action: 'Edit Transaksi',
+        sheetTarget: tx.sheetName,
+        rowTarget: 'Baris ' + tx.rowIndex,
+        previousData: oldSnap,
+        newData: formatTxLogSnapshot(tx.kind === 'E', nextDate, nextDesc, tx.cat, nextAmt),
+        summary: diffText,
+        statusSource: 'Berhasil · Bot Telegram'
+      }]);
+
+      var updatedTx = readSingleSavedTx_(ss, tx.kind, tx.rowIndex);
+      if (updatedTx) {
+        var detailObj = buildSavedTxDetailPayload_(chatId, updatedTx, state.filter, state.page);
+        sendTelegramMessage_(botToken, chatId, '✅ <b>Perubahan Tersimpan</b>\n\n' + detailObj.text, detailObj.replyMarkup);
+      }
+    } finally {
+      lock.releaseLock();
+    }
+  }
+}
+
+function handleTelegramUpdate_(update, e, isPolling) {
+  var botToken = getTelegramBotToken_();
+  if (!botToken) return;
+
+  if (!isPolling) {
+    var configuredSecret = getTelegramWebhookSecret_();
+    if (configuredSecret) {
+      var reqSecret = String((e && e.parameter && e.parameter.tg_secret) || '');
+      if (!constantTimeEqual(reqSecret, configuredSecret)) {
+        return;
+      }
+    }
+  }
+
+  if (update.update_id !== undefined && update.update_id !== null) {
+    var updKey = 'TG_UPD_' + String(update.update_id);
+    var updCache = CacheService.getScriptCache();
+    if (updCache.get(updKey)) {
+      return;
+    }
+    updCache.put(updKey, '1', 300);
+  }
+
+  if (update.callback_query) {
+    handleTelegramCallbackQuery_(botToken, update.callback_query);
+    return;
+  }
+
+  var msg = update.message;
+  if (!msg || (msg.from && msg.from.is_bot)) return;
+
+  var chatId = String((msg.chat && msg.chat.id) || '').trim();
+  if (!chatId) return;
+
+  var allowedIds = getAllowedTelegramChatIds_();
+  if (allowedIds.length === 0) {
+    sendTelegramMessage_(
+      botToken,
+      chatId,
+      '🔒 <b>Bot Belum Diotorisasi</b>\n\nChat ID Anda: <code>' + escapeTelegramHtml_(chatId) + '</code>\n\nTambahkan properti berikut di <b>Apps Script &gt; Project Settings &gt; Script Properties</b>:\n• <code>TELEGRAM_ALLOWED_CHAT_ID</code> = <code>' + escapeTelegramHtml_(chatId) + '</code>\n\nSetelah disimpan, kirim ulang catatan transaksi Anda.'
+    );
+    return;
+  }
+
+  if (!isTelegramChatAuthorized_(chatId)) {
+    sendTelegramMessage_(
+      botToken,
+      chatId,
+      '⛔ Akses ditolak. Chat ID Anda (<code>' + escapeTelegramHtml_(chatId) + '</code>) belum terdaftar di <code>TELEGRAM_ALLOWED_CHAT_ID</code>.'
+    );
+    return;
+  }
+
+  var rawText = String(msg.text || msg.caption || '').trim();
+  if (!rawText) {
+    var menuEmpty = buildTelegramMainMenuPayload_();
+    sendTelegramMessage_(botToken, chatId, menuEmpty.text, menuEmpty.replyMarkup);
+    return;
+  }
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    sendTelegramMessage_(
+      botToken,
+      chatId,
+      '⚠️ <b>Spreadsheet Tidak Terhubung</b>\n\nPastikan kode Apps Script dipasang langsung dari menu <b>Ekstensi &gt; Apps Script</b> di dalam Google Spreadsheet Anda.'
+    );
+    return;
+  }
+
+  var cmdMatch = rawText.match(/^\/([a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]*))?$/);
+  var noteToParse = rawText;
+
+  if (cmdMatch) {
+    clearTelegramChatState_(chatId);
+    var cmd = String(cmdMatch[1] || '').toLowerCase();
+    var cmdArg = String(cmdMatch[2] || '').trim();
+
+    if (cmd === 'start' || cmd === 'help' || cmd === 'menu') {
+      var menuPayload = buildTelegramMainMenuPayload_();
+      sendTelegramMessage_(botToken, chatId, menuPayload.text, menuPayload.replyMarkup);
+      return;
+    }
+    if (cmd === 'id') {
+      sendTelegramMessage_(botToken, chatId, '🆔 Chat ID Anda: <code>' + escapeTelegramHtml_(chatId) + '</code>');
+      return;
+    }
+    if (cmd === 'kategori') {
+      var catRulesList = readCategoryRulesFromSheet_(ss);
+      var catLines = ['🏷 <b>Daftar Kategori (Sheet KATEGORI)</b>', ''];
+      if (catRulesList.length === 0) {
+        catLines.push('<i>Daftar kategori di sheet KATEGORI masih kosong.</i>');
+      } else {
+        for (var cIdx = 0; cIdx < catRulesList.length; cIdx++) {
+          var guideSuffix = catRulesList[cIdx].guide ? ' — <i>' + escapeTelegramHtml_(catRulesList[cIdx].guide.slice(0, 70)) + '</i>' : '';
+          catLines.push((cIdx + 1) + '. <b>' + escapeTelegramHtml_(catRulesList[cIdx].name) + '</b>' + guideSuffix);
+        }
+      }
+      sendTelegramMessage_(botToken, chatId, catLines.join('\n'), {
+        inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:month' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+      });
+      return;
+    }
+    if (cmd === 'hariini' || cmd === 'ringkasan') {
+      var sumToday = buildTelegramSummaryPayload_(ss, 'today');
+      sendTelegramMessage_(botToken, chatId, sumToday.text, sumToday.replyMarkup);
+      return;
+    }
+    if (cmd === 'bulanini') {
+      var sumMonth = buildTelegramSummaryPayload_(ss, 'month');
+      sendTelegramMessage_(botToken, chatId, sumMonth.text, sumMonth.replyMarkup);
+      return;
+    }
+    if (cmd === 'saldo') {
+      var sumAll = buildTelegramSummaryPayload_(ss, 'all');
+      sendTelegramMessage_(botToken, chatId, sumAll.text, sumAll.replyMarkup);
+      return;
+    }
+    if (cmd === 'riwayat' || cmd === 'edit' || cmd === 'hapus' || cmd === 'terbaru') {
+      var listObj = buildSavedTxListPayload_(ss, 'all', 0, cmdArg);
+      sendTelegramMessage_(botToken, chatId, listObj.text, listObj.replyMarkup);
+      return;
+    }
+    if (cmd === 'tanya') {
+      if (!cmdArg) {
+        sendTelegramMessage_(botToken, chatId, 'Ketik pertanyaan setelah /tanya, contoh:\n<code>/tanya berapa pengeluaran makan bulan ini?</code>');
+        return;
+      }
+      var qaWait = sendTelegramMessage_(botToken, chatId, '⏳ <i>Menganalisa data keuangan...</i>');
+      var qaWaitId = qaWait && qaWait.ok && qaWait.result ? qaWait.result.message_id : null;
+      var qaRes = answerTelegramDataQuestion_(ss, cmdArg);
+      var qaText = qaRes.ok
+        ? '🤖 <b>Jawaban Data Keuangan</b>\n\n' + escapeTelegramHtml_(qaRes.answer)
+        : '⚠️ <b>Gagal Menjawab</b>\n\n' + escapeTelegramHtml_(qaRes.error);
+      var qaMarkup = {
+        inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:month' }, { text: '📋 Riwayat', callback_data: 'tx_ls:all:0' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+      };
+      renderInteractivePayload_(botToken, chatId, qaWaitId, { text: qaText, replyMarkup: qaMarkup });
+      return;
+    }
+    if (cmd === 'catat' && cmdArg) {
+      noteToParse = cmdArg;
+    } else {
+      var fallbackMenu = buildTelegramMainMenuPayload_();
+      sendTelegramMessage_(botToken, chatId, 'Perintah tidak dikenali. Pilih menu di bawah atau kirim catatan transaksi langsung:', fallbackMenu.replyMarkup);
+      return;
+    }
+  } else {
+    var activeState = getTelegramChatState_(chatId);
+    if (activeState) {
+      handleTelegramStateInput_(botToken, chatId, ss, rawText, activeState);
+      return;
+    }
+
+    if (isLikelyEditOrDeleteRequest_(rawText)) {
+      var kw = rawText.replace(/^(?:edit|ubah|ganti|koreksi|revisi|hapus|delete)\s*(?:transaksi|data|catatan)?\s*/i, '').trim();
+      var edListObj = buildSavedTxListPayload_(ss, 'all', 0, kw);
+      sendTelegramMessage_(botToken, chatId, edListObj.text, edListObj.replyMarkup);
+      return;
+    }
+
+    if (isLikelyQuestion_(rawText)) {
+      var qWait = sendTelegramMessage_(botToken, chatId, '⏳ <i>Membaca ringkasan data...</i>');
+      var qWaitId = qWait && qWait.ok && qWait.result ? qWait.result.message_id : null;
+      var qRes = answerTelegramDataQuestion_(ss, rawText);
+      var qText = qRes.ok
+        ? '🤖 <b>Ringkasan & Jawaban AI</b>\n\n' + escapeTelegramHtml_(qRes.answer)
+        : '⚠️ <b>Gagal Memproses Pertanyaan</b>\n\n' + escapeTelegramHtml_(qRes.error);
+      var qMarkup = {
+        inline_keyboard: [[{ text: '📊 Ringkasan Periode', callback_data: 'm_sum:month' }, { text: '📋 Edit / Hapus Data', callback_data: 'tx_ls:all:0' }]]
+      };
+      renderInteractivePayload_(botToken, chatId, qWaitId, { text: qText, replyMarkup: qMarkup });
+      return;
+    }
+  }
+
+  var waitRes = sendTelegramMessage_(botToken, chatId, '⏳ <i>Menganalisa catatan transaksi...</i>');
+  var waitMsgId = waitRes && waitRes.ok && waitRes.result ? waitRes.result.message_id : null;
+
+  var refDate = getTzNowIso_(ss, 0);
+  var rules = readCategoryRulesFromSheet_(ss);
+  var parseRes = parseTransactionsCore_(noteToParse, rules, refDate);
+
+  if (!parseRes.ok) {
+    var errHtml = '⚠️ <b>Gagal Menganalisa Catatan</b>\n\n' + escapeTelegramHtml_(parseRes.error || 'Terjadi kesalahan.') +
+      '\n\n<i>Tip: Jika ingin bertanya soal data keuangan, tambahkan tanda tanya (?) atau ketuk Menu di bawah.</i>';
+    renderInteractivePayload_(botToken, chatId, waitMsgId, {
+      text: errHtml,
+      replyMarkup: {
+        inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:today' }, { text: '📋 Riwayat · Edit', callback_data: 'tx_ls:all:0' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+      }
+    });
+    return;
+  }
+
+  var draftId = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  var draftPayload = {
+    chatId: chatId,
+    createdAt: Date.now(),
+    usedApi: parseRes.usedApi || '',
+    items: parseRes.transactions
+  };
+  CacheService.getScriptCache().put('TG_DRAFT_' + draftId, JSON.stringify(draftPayload), 900);
+
+  var previewObj = buildDraftPreviewPayload_(draftId, draftPayload);
+  var finalRes = renderInteractivePayload_(botToken, chatId, waitMsgId, previewObj);
+
+  if (!finalRes || !finalRes.ok) {
+    callTelegramApi_(botToken, 'sendMessage', {
+      chat_id: chatId,
+      text: '⚠️ Gagal menampilkan pratinjau (' + String((finalRes && finalRes.error) || 'unknown') + '). Coba ulangi catatan Anda.'
+    });
+  }
+}
+
+function registerTelegramCommands_(botToken) {
+  callTelegramApi_(botToken, 'setMyCommands', {
+    commands: [
+      { command: 'menu', description: 'Menu interaktif utama (Catat, Edit, Ringkasan)' },
+      { command: 'riwayat', description: 'Lihat, edit, atau hapus transaksi tersimpan' },
+      { command: 'ringkasan', description: 'Ringkasan interaktif harian, bulanan & saldo' },
+      { command: 'hariini', description: 'Ringkasan transaksi hari ini' },
+      { command: 'bulanini', description: 'Ringkasan transaksi bulan ini' },
+      { command: 'saldo', description: 'Ringkasan saldo keseluruhan' },
+      { command: 'tanya', description: 'Tanya AI tentang data keuangan Anda' },
+      { command: 'kategori', description: 'Lihat daftar kategori' },
+      { command: 'catat', description: 'Catat transaksi (berguna di grup)' },
+      { command: 'id', description: 'Cek Chat ID Telegram Anda' },
+      { command: 'help', description: 'Panduan penggunaan bot' }
+    ]
+  });
+}
+
+function prosesAntreanTelegram() {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(300)) {
+    return;
+  }
+  try {
+    invalidateScriptPropsCache();
+    var botToken = getTelegramBotToken_();
+    if (!botToken) return;
+
+    var props = PropertiesService.getScriptProperties();
+    var offset = Number(props.getProperty('TG_UPDATE_OFFSET') || 0) || 0;
+
+    var res = callTelegramApi_(botToken, 'getUpdates', {
+      offset: offset,
+      limit: 20,
+      timeout: 0,
+      allowed_updates: ['message', 'callback_query']
+    });
+
+    if (!res.ok && /webhook/i.test(String(res.error || ''))) {
+      callTelegramApi_(botToken, 'deleteWebhook', { drop_pending_updates: false });
+      res = callTelegramApi_(botToken, 'getUpdates', {
+        offset: offset,
+        limit: 20,
+        timeout: 0,
+        allowed_updates: ['message', 'callback_query']
+      });
+    }
+
+    var updates = (res.ok && Array.isArray(res.result)) ? res.result : [];
+    if (updates.length === 0) {
+      return;
+    }
+
+    for (var i = 0; i < updates.length; i++) {
+      var upd = updates[i];
+      if (upd && typeof upd.update_id === 'number') {
+        offset = upd.update_id + 1;
+        props.setProperty('TG_UPDATE_OFFSET', String(offset));
+      }
+      try {
+        handleTelegramUpdate_(upd, null, true);
+      } catch (itemErr) {
+        Logger.log('Error proses update Telegram: ' + String((itemErr && itemErr.message) || itemErr));
+      }
+    }
+
+    var followStart = Date.now();
+    while (Date.now() - followStart < 20000) {
+      var followRes = callTelegramApi_(botToken, 'getUpdates', {
+        offset: offset,
+        limit: 10,
+        timeout: 12,
+        allowed_updates: ['message', 'callback_query']
+      });
+      var followUpdates = (followRes.ok && Array.isArray(followRes.result)) ? followRes.result : [];
+      if (followUpdates.length === 0) {
+        break;
+      }
+      for (var j = 0; j < followUpdates.length; j++) {
+        var fUpd = followUpdates[j];
+        if (fUpd && typeof fUpd.update_id === 'number') {
+          offset = fUpd.update_id + 1;
+          props.setProperty('TG_UPDATE_OFFSET', String(offset));
+        }
+        try {
+          handleTelegramUpdate_(fUpd, null, true);
+        } catch (fErr) {
+          Logger.log('Error proses follow-up Telegram: ' + String((fErr && fErr.message) || fErr));
+        }
+      }
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function aktifkanPollingTelegram() {
+  invalidateScriptPropsCache();
+  var botToken = getTelegramBotToken_();
+  if (!botToken) {
+    throw new Error('TELEGRAM_BOT_TOKEN belum diatur di Project Settings > Script Properties.');
+  }
+
+  var delRes = callTelegramApi_(botToken, 'deleteWebhook', { drop_pending_updates: true });
+  if (!delRes.ok) {
+    throw new Error('Gagal membersihkan webhook lama Telegram: ' + delRes.error);
+  }
+
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'prosesAntreanTelegram') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+
+  ScriptApp.newTrigger('prosesAntreanTelegram')
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  registerTelegramCommands_(botToken);
+  Logger.log('Bot Telegram (Mode Polling Apps Script tiap 1 menit) berhasil diaktifkan! Webhook lama (302 Found) telah dibersihkan.');
+}
+
+function hapusPollingTelegram() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var removed = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'prosesAntreanTelegram') {
+      ScriptApp.deleteTrigger(triggers[i]);
+      removed += 1;
+    }
+  }
+  Logger.log('Trigger polling Telegram dihapus: ' + removed);
+}
+
+function aktifkanWebhookTelegram() {
+  invalidateScriptPropsCache();
+  var botToken = getTelegramBotToken_();
+  if (!botToken) {
+    throw new Error('TELEGRAM_BOT_TOKEN belum diatur di Project Settings > Script Properties.');
+  }
+
+  var props = PropertiesService.getScriptProperties();
+  var webhookUrl = String(props.getProperty('TELEGRAM_WEBHOOK_PROXY_URL') || props.getProperty('TELEGRAM_WEBAPP_URL') || '').trim();
+  if (!webhookUrl) {
+    throw new Error('Isi TELEGRAM_WEBHOOK_PROXY_URL terlebih dahulu (atau jalankan "aktifkanPollingTelegram" agar berjalan langsung di Apps Script tanpa server tambahan).');
+  }
+  if (/^https:\/\/script\.google\.com\//i.test(webhookUrl)) {
+    throw new Error('Telegram menolak redirect 302 Found dari URL script.google.com secara langsung. Jalankan fungsi "aktifkanPollingTelegram" agar bot berjalan langsung di Apps Script tanpa proxy!');
+  }
+  if (!/^https:\/\//i.test(webhookUrl)) {
+    throw new Error('URL webhook proxy harus diawali https://');
+  }
+
+  var secret = String(props.getProperty('TELEGRAM_WEBHOOK_SECRET') || '').trim();
+  if (!secret || secret.length < 16) {
+    secret = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('TELEGRAM_WEBHOOK_SECRET', secret);
+  }
+
+  var sep = webhookUrl.indexOf('?') === -1 ? '?' : '&';
+  var fullWebhookUrl = webhookUrl + sep + 'tg_secret=' + encodeURIComponent(secret);
+
+  var res = callTelegramApi_(botToken, 'setWebhook', {
+    url: fullWebhookUrl,
+    allowed_updates: ['message', 'callback_query'],
+    drop_pending_updates: true
+  });
+  if (!res.ok) {
+    throw new Error('Gagal mengatur webhook Telegram: ' + res.error);
+  }
+
+  hapusPollingTelegram();
+  registerTelegramCommands_(botToken);
+  Logger.log('Webhook Bot Telegram berhasil diaktifkan ke proxy: ' + webhookUrl);
+}
+
+function cekStatusTelegram() {
+  invalidateScriptPropsCache();
+  var botToken = getTelegramBotToken_();
+  var geminiKey = getGeminiApiKey();
+  var allowedIds = getAllowedTelegramChatIds_();
+  var triggers = ScriptApp.getProjectTriggers();
+  var pollingCount = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'prosesAntreanTelegram') {
+      pollingCount += 1;
+    }
+  }
+  Logger.log('GEMINI_API_KEY terpasang: ' + (geminiKey ? 'YA (' + geminiKey.slice(0, 6) + '...)' : 'TIDAK'));
+  Logger.log('TELEGRAM_ALLOWED_CHAT_ID: ' + (allowedIds.length > 0 ? allowedIds.join(', ') : '(kosong)'));
+  Logger.log('Trigger Polling Telegram aktif: ' + (pollingCount > 0 ? 'YA (' + pollingCount + ' trigger)' : 'TIDAK'));
+  if (!botToken) {
+    Logger.log('TELEGRAM_BOT_TOKEN: TIDAK TERPASANG');
+    return;
+  }
+  var meRes = callTelegramApi_(botToken, 'getMe', {});
+  Logger.log('Bot getMe: ' + JSON.stringify(meRes));
+  var hookRes = callTelegramApi_(botToken, 'getWebhookInfo', {});
+  Logger.log('Webhook Info: ' + JSON.stringify(hookRes));
+}
+
+function hapusWebhookTelegram() {
+  invalidateScriptPropsCache();
+  var botToken = getTelegramBotToken_();
+  if (!botToken) {
+    throw new Error('TELEGRAM_BOT_TOKEN belum diatur di Project Settings > Script Properties.');
+  }
+  var res = callTelegramApi_(botToken, 'deleteWebhook', { drop_pending_updates: false });
+  if (!res.ok) {
+    throw new Error('Gagal menghapus webhook Telegram: ' + res.error);
+  }
+  Logger.log('Webhook Bot Telegram berhasil dihapus.');
+}
+
+function parseTxLogSnapshot_(isExpense, rawStr) {
+  var s = String(rawStr || '').replace(/^'/, '').trim();
+  if (!s || s === '(tidak ada)' || s === '(data baru)' || s === '(dihapus)' || s === '(data terhapus)') {
+    return null;
+  }
+  var m = isExpense
+    ? s.match(/^Tanggal:\s*(.*?)\s*\|\s*Keterangan:\s*([\s\S]*?)\s*\|\s*Kategori:\s*(.*?)\s*\|\s*Nominal:\s*(.+)$/i)
+    : s.match(/^Tanggal:\s*(.*?)\s*\|\s*Keterangan:\s*([\s\S]*?)\s*\|\s*Nominal:\s*(.+)$/i);
+  if (!m) return null;
+
+  var rawDate = String(m[1] || '').trim();
+  var normDate = normalizeLogDate(rawDate);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normDate)) return null;
+
+  var rawDesc = String(m[2] || '').trim();
+  var desc = rawDesc === '(kosong)' ? '' : rawDesc;
+
+  var cat = '';
+  var amtRaw = '';
+  if (isExpense) {
+    var rawCat = String(m[3] || '').trim();
+    cat = rawCat === '(kosong)' ? '' : rawCat;
+    amtRaw = String(m[4] || '').trim();
+  } else {
+    amtRaw = String(m[3] || '').trim();
+  }
+  var amt = parseLogAmount(amtRaw);
+  if (!isFinite(amt) || amt <= 0) return null;
+
+  return {
+    date: normDate,
+    desc: desc,
+    cat: cat,
+    amt: amt
+  };
+}
+
+function parseCatLogSnapshot_(rawStr) {
+  var s = String(rawStr || '').replace(/^'/, '').trim();
+  if (!s || s === '(tidak ada)' || s === '(data baru)' || s === '(dihapus)') return null;
+  var m = s.match(/^Kategori:\s*(.*?)\s*\|\s*Keterangan AI:\s*([\s\S]*?)(?:\s*\|\s*Icon:\s*(.+))?$/i);
+  if (!m) return null;
+  var name = String(m[1] || '').trim();
+  if (!name) return null;
+  var rawGuide = String(m[2] || '').trim();
+  var guide = rawGuide === '(kosong)' ? '' : rawGuide;
+  var icon = m[3] ? String(m[3] || '').trim() : '';
+  return { name: name, guide: guide, icon: icon, hasIcon: Boolean(m[3]) };
+}
+
+function doesSheetRowMatchSnapshot_(sheet, rowIndex, isExpense, snap, tz) {
+  if (!sheet || !snap || rowIndex < 2 || rowIndex > sheet.getLastRow()) return false;
+  var range = sheet.getRange(rowIndex, 1, 1, isExpense ? 4 : 3);
+  var vals = range.getValues()[0] || [];
+  var disps = range.getDisplayValues()[0] || [];
+  var dIso = extractSheetDateIso_(vals[0], disps[0], tz);
+  var desc = String(disps[1] || vals[1] || '').trim();
+  var amt = extractSheetNumber_(vals[isExpense ? 3 : 2], disps[isExpense ? 3 : 2]);
+  if (dIso !== snap.date || desc !== snap.desc || amt !== snap.amt) return false;
+  if (isExpense) {
+    var cat = String(disps[2] || vals[2] || '').trim();
+    if (cat !== snap.cat) return false;
+  }
+  return true;
+}
+
+function handleRestoreFromLog_(ss, body) {
+  if (!ss) {
+    return jsonOutput({ ok: false, error: 'Spreadsheet tidak terhubung.' });
+  }
+  var actionType = String(body.actionType || '').trim();
+  var sheetTarget = String(body.sheetTarget || '').trim();
+  var rowTarget = String(body.rowTarget || '').trim();
+  var previousData = String(body.previousData || '').trim();
+  var newData = String(body.newData || '').trim();
+
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(5000);
+  } catch (eLock) {
+    return jsonOutput({ ok: false, error: 'Server sedang sibuk memproses perubahan lain. Coba lagi.' });
+  }
+
+  try {
+    if (actionType === 'Edit Kategori') {
+      if (sheetTarget === 'KATEGORI (Icon)') {
+        var iconMatch = previousData.replace(/^'/, '').match(/^Icon:\s*(.+)$/i);
+        if (!iconMatch) {
+          return jsonOutput({ ok: false, error: 'Snapshot icon kategori pada log tidak valid.' });
+        }
+        var prevIconRaw = String(iconMatch[1] || '').trim();
+        var nextIconKey = prevIconRaw === 'Otomatis' ? '' : prevIconRaw;
+        setCategoryIconInProps(rowTarget, nextIconKey, '', true);
+        appendLogDataEntries(ss, [{
+          action: 'Pulihkan Data',
+          sheetTarget: 'KATEGORI (Icon)',
+          rowTarget: rowTarget,
+          previousData: newData,
+          newData: previousData,
+          summary: 'Memulihkan icon kategori "' + rowTarget + '" ke ' + (prevIconRaw || 'Otomatis'),
+          statusSource: 'Berhasil · Web App (Pulihkan Log)'
+        }]);
+        return jsonOutput({ ok: true, message: 'Icon kategori "' + rowTarget + '" dipulihkan.' });
+      }
+
+      var prevCat = parseCatLogSnapshot_(previousData);
+      var newCat = parseCatLogSnapshot_(newData);
+      if (!prevCat || !newCat) {
+        return jsonOutput({ ok: false, error: 'Snapshot kategori pada log tidak dapat dipulihkan.' });
+      }
+      var catSheet = findSheet(ss, 'KATEGORI');
+      if (!catSheet || catSheet.getLastRow() < 1) {
+        return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
+      }
+      var catVals = catSheet.getRange(1, 1, catSheet.getLastRow(), 2).getDisplayValues();
+      var reqCatRowM = rowTarget.match(/Baris\s+(\d+)/i);
+      var targetCatRow = 0;
+      if (reqCatRowM) {
+        var rCand = Number(reqCatRowM[1]);
+        if (rCand >= 1 && rCand <= catVals.length && String(catVals[rCand - 1][0] || '').trim().toLowerCase() === newCat.name.toLowerCase()) {
+          targetCatRow = rCand;
+        }
+      }
+      if (targetCatRow === 0) {
+        for (var ci = 0; ci < catVals.length; ci++) {
+          if (String(catVals[ci][0] || '').trim().toLowerCase() === newCat.name.toLowerCase()) {
+            targetCatRow = ci + 1;
+            break;
+          }
+        }
+      }
+      if (targetCatRow === 0) {
+        return jsonOutput({ ok: false, error: 'Kategori "' + newCat.name + '" sudah tidak ada atau namanya telah diubah lagi.' });
+      }
+      if (prevCat.name.toLowerCase() !== newCat.name.toLowerCase()) {
+        for (var di = 0; di < catVals.length; di++) {
+          if (di + 1 === targetCatRow) continue;
+          if (String(catVals[di][0] || '').trim().toLowerCase() === prevCat.name.toLowerCase()) {
+            return jsonOutput({ ok: false, error: 'Tidak dapat memulihkan karena nama "' + prevCat.name + '" sudah dipakai di baris lain.' });
+          }
+        }
+      }
+      catSheet.getRange(targetCatRow, 1, 1, 2).setValues([[prevCat.name, prevCat.guide]]);
+      setCategoryIconInProps(prevCat.name, prevCat.icon, newCat.name, prevCat.hasIcon);
+      var syncedBack = 0;
+      if (prevCat.name !== newCat.name && sheetTarget.indexOf('input PENGELUARAN') !== -1) {
+        var expCatSh = findSheet(ss, 'input PENGELUARAN');
+        if (expCatSh && expCatSh.getLastRow() >= 2) {
+          var rngC = expCatSh.getRange(2, 3, expCatSh.getLastRow() - 1, 1);
+          var valsC = rngC.getValues();
+          var changedC = false;
+          for (var ei = 0; ei < valsC.length; ei++) {
+            if (String(valsC[ei][0] || '').trim().toLowerCase() === newCat.name.toLowerCase()) {
+              valsC[ei][0] = prevCat.name;
+              changedC = true;
+              syncedBack += 1;
+            }
+          }
+          if (changedC) rngC.setValues(valsC);
+        }
+      }
+      appendLogDataEntries(ss, [{
+        action: 'Pulihkan Data',
+        sheetTarget: catSheet.getName() + (syncedBack > 0 ? ' + input PENGELUARAN' : ''),
+        rowTarget: 'Baris ' + targetCatRow + (syncedBack > 0 ? ' (+' + syncedBack + ' transaksi)' : ''),
+        previousData: newData,
+        newData: previousData,
+        summary: 'Memulihkan kategori "' + prevCat.name + '" dari riwayat perubahan' + (syncedBack > 0 ? ' (+' + syncedBack + ' transaksi)' : ''),
+        statusSource: 'Berhasil · Web App (Pulihkan Log)'
+      }]);
+      return jsonOutput({ ok: true, message: 'Kategori "' + prevCat.name + '" berhasil dipulihkan.' });
+    }
+
+    var sheet = findSheet(ss, sheetTarget);
+    if (!sheet) {
+      return jsonOutput({ ok: false, error: 'Sheet tujuan tidak ditemukan: ' + sheetTarget });
+    }
+    var sheetLower = sheet.getName().toLowerCase();
+    var isExpense = sheetLower.indexOf('pengeluaran') !== -1;
+    var isIncome = sheetLower.indexOf('pemasukan') !== -1;
+    if (!isExpense && !isIncome) {
+      return jsonOutput({ ok: false, error: 'Entri log pada sheet "' + sheetTarget + '" tidak mendukung pemulihan otomatis.' });
+    }
+
+    var prevSnap = parseTxLogSnapshot_(isExpense, previousData);
+    if (!prevSnap) {
+      return jsonOutput({ ok: false, error: 'Snapshot "Data Sebelumnya" tidak valid atau tidak berisi transaksi yang dapat dipulihkan.' });
+    }
+
+    var tz = ss.getSpreadsheetTimeZone() || Session.getScriptTimeZone() || 'Asia/Jakarta';
+    var restoreRowArr = isExpense
+      ? [prevSnap.date, prevSnap.desc, prevSnap.cat, prevSnap.amt]
+      : [prevSnap.date, prevSnap.desc, prevSnap.amt];
+    var restoreVals = parseRowValues(restoreRowArr, isExpense);
+
+    if (actionType === 'Hapus Transaksi') {
+      var colA = sheet.getRange(1, 1, sheet.getMaxRows(), 1).getValues();
+      var lastNonEmpty = 1;
+      for (var ca = colA.length - 1; ca >= 0; ca--) {
+        if (String(colA[ca][0]).trim() !== '') { lastNonEmpty = ca + 1; break; }
+      }
+      var insertedRow = lastNonEmpty + 1;
+      sheet.getRange(insertedRow, 1, 1, restoreVals.length).setValues([restoreVals]);
+      appendLogDataEntries(ss, [{
+        action: 'Pulihkan Data',
+        sheetTarget: sheet.getName(),
+        rowTarget: 'Baris ' + insertedRow,
+        previousData: '(data terhapus)',
+        newData: formatTxLogSnapshot(isExpense, prevSnap.date, prevSnap.desc, prevSnap.cat, prevSnap.amt),
+        summary: 'Memulihkan transaksi terhapus ke baris ' + insertedRow + ' (' + (prevSnap.desc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(prevSnap.amt) + ')',
+        statusSource: 'Berhasil · Web App (Pulihkan Log)'
+      }]);
+      return jsonOutput({
+        ok: true,
+        restoredRowIndex: insertedRow,
+        message: 'Transaksi "' + (prevSnap.desc || 'Tanpa keterangan') + '" berhasil dipulihkan ke ' + sheet.getName() + ' (Baris ' + insertedRow + ').'
+      });
+    }
+
+    if (actionType === 'Edit Transaksi' || actionType === 'Pulihkan Data') {
+      var currSnap = parseTxLogSnapshot_(isExpense, newData);
+      if (!currSnap) {
+        return jsonOutput({ ok: false, error: 'Snapshot "Data Sesudahnya" tidak valid untuk verifikasi pemulihan.' });
+      }
+      var reqRowM = rowTarget.match(/Baris\s+(\d+)/i);
+      var reqRow = reqRowM ? Number(reqRowM[1]) : 0;
+      var matchedRow = 0;
+
+      if (reqRow >= 2 && doesSheetRowMatchSnapshot_(sheet, reqRow, isExpense, currSnap, tz)) {
+        matchedRow = reqRow;
+      } else {
+        var maxRow = sheet.getLastRow();
+        for (var sr = maxRow; sr >= 2; sr--) {
+          if (doesSheetRowMatchSnapshot_(sheet, sr, isExpense, currSnap, tz)) {
+            matchedRow = sr;
+            break;
+          }
+        }
+      }
+
+      if (matchedRow === 0) {
+        return jsonOutput({
+          ok: false,
+          error: 'Baris transaksi di Google Sheets tidak lagi cocok dengan "Data Sesudahnya" (kemungkinan sudah diubah lagi atau dihapus). Pulihkan entri log yang lebih baru terlebih dahulu.'
+        });
+      }
+
+      sheet.getRange(matchedRow, 1, 1, restoreVals.length).setValues([restoreVals]);
+      appendLogDataEntries(ss, [{
+        action: 'Pulihkan Data',
+        sheetTarget: sheet.getName(),
+        rowTarget: 'Baris ' + matchedRow,
+        previousData: formatTxLogSnapshot(isExpense, currSnap.date, currSnap.desc, currSnap.cat, currSnap.amt),
+        newData: formatTxLogSnapshot(isExpense, prevSnap.date, prevSnap.desc, prevSnap.cat, prevSnap.amt),
+        summary: 'Mengembalikan baris ' + matchedRow + ' ke kondisi sebelum perubahan (' + (prevSnap.desc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(prevSnap.amt) + ')',
+        statusSource: 'Berhasil · Web App (Pulihkan Log)'
+      }]);
+      return jsonOutput({
+        ok: true,
+        restoredRowIndex: matchedRow,
+        message: 'Baris ' + matchedRow + ' di ' + sheet.getName() + ' berhasil dikembalikan ke data sebelumnya.'
+      });
+    }
+
+    return jsonOutput({ ok: false, error: 'Jenis log "' + actionType + '" tidak mendukung pemulihan.' });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function doPost(e) {
+  invalidateScriptPropsCache();
+  try {
+    var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+
+    if (body && typeof body === 'object' && !body.action && (body.message || body.callback_query)) {
+      try {
+        handleTelegramUpdate_(body, e);
+      } catch (tgErr) {
+        var tgErrText = String((tgErr && tgErr.message) || tgErr || 'Unknown error');
+        Logger.log('Error Telegram webhook: ' + tgErrText);
+        try {
+          var errChatId = String(
+            (body.message && body.message.chat && body.message.chat.id) ||
+            (body.callback_query && body.callback_query.message && body.callback_query.message.chat && body.callback_query.message.chat.id) ||
+            ''
+          ).trim();
+          var errToken = getTelegramBotToken_();
+          if (errToken && errChatId && isTelegramChatAuthorized_(errChatId)) {
+            callTelegramApi_(errToken, 'sendMessage', {
+              chat_id: errChatId,
+              text: '⚠️ Terjadi kesalahan saat memproses pesan di Apps Script: ' + tgErrText
+            });
+          }
+        } catch (ignoreNotifyErr) {}
+      }
+      return jsonOutput({ ok: true });
+    }
+
+    if (body.action === 'getAuthStatus') {
+      var authDisabledNow = isAuthDisabled_();
+      var cfgPass = getConfiguredPassword();
+      var cfgSettingsPass = getConfiguredSettingsPassword_();
+      return jsonOutput({
+        ok: true,
+        loginEnabled: !authDisabledNow,
+        passwordConfigured: Boolean(cfgPass && cfgPass !== 'GANTI_SANDI_ANDA'),
+        settingsPasswordConfigured: Boolean(cfgSettingsPass)
+      });
+    }
+
+    if (body.action === 'verifyPassword') {
+      var expected = getConfiguredPassword();
+      if (!expected || expected === 'GANTI_SANDI_ANDA') {
+        return jsonOutput({
+          ok: false,
+          error: 'Sandi belum diatur di Apps Script. Ubah ACCESS_PASSWORD terlebih dahulu lalu Deploy New Version.'
+        });
+      }
+      var supplied = String(body.password || '');
+      if (constantTimeEqual(supplied, expected)) {
+        var sessionMinutes = getConfiguredSessionMinutes(body.sessionDurationMinutes);
+        var expiresAt = Date.now() + sessionMinutes * 60 * 1000;
+        var token = signSessionToken(expiresAt);
+        return jsonOutput({
+          ok: true,
+          token: token,
+          expiresAt: expiresAt,
+          sessionDurationMinutes: sessionMinutes
+        });
+      }
+      return jsonOutput({ ok: false, error: 'Sandi yang Anda masukkan salah.' });
+    }
+
+    var authDisabled = isAuthDisabled_();
+    var auth = verifySessionToken(body.token);
+    if (!authDisabled && !auth) {
+      return jsonOutput({
+        ok: false,
+        unauthorized: true,
+        error: 'Sesi Anda telah berakhir atau belum masuk. Silakan masukkan sandi kembali.'
+      });
+    }
+
+    if (body.action === 'ping') {
+      return jsonOutput({ ok: true, loginEnabled: !authDisabled });
+    }
+
+    if (body.action === 'getDataRevision') {
+      return jsonOutput({
+        ok: true,
+        revision: computeDataRevision_(SpreadsheetApp.getActiveSpreadsheet())
+      });
+    }
+
+    if (body.action === 'verifySettingsPassword') {
+      var customSettingsPass = getConfiguredSettingsPassword_();
+      var dashboardPass = getConfiguredPassword();
+      var hasDashboardPass = Boolean(dashboardPass && dashboardPass !== 'GANTI_SANDI_ANDA');
+      var expectedSettingsPass = customSettingsPass || (hasDashboardPass ? dashboardPass : '');
+      if (!expectedSettingsPass) {
+        return jsonOutput({
+          ok: false,
+          needsSettingsPasswordSetup: true,
+          error: 'Sandi pengaturan belum diatur. Silakan buat sandi baru terlebih dahulu.'
+        });
+      }
+      var suppliedSettingsPass = String(body.password || '');
+      if (constantTimeEqual(suppliedSettingsPass, expectedSettingsPass)) {
+        return jsonOutput({
+          ok: true,
+          mode: customSettingsPass ? 'custom' : 'dashboard'
+        });
+      }
+      return jsonOutput({
+        ok: false,
+        error: 'Sandi pengaturan yang Anda masukkan salah.'
+      });
+    }
+
+    if (body.action === 'updateSettingsPassword') {
+      var settingsProps = PropertiesService.getScriptProperties();
+      var existingCustomSettingsPass = getConfiguredSettingsPassword_();
+      var existingDashPass = getConfiguredPassword();
+      var hasDashPass = Boolean(existingDashPass && existingDashPass !== 'GANTI_SANDI_ANDA');
+      var activeExpectedPass = existingCustomSettingsPass || (hasDashPass ? existingDashPass : '');
+      var settingsMode = body.mode === 'followDashboard' ? 'followDashboard' : 'custom';
+
+      if (activeExpectedPass) {
+        var suppliedCurr = String(body.currentPassword || '');
+        if (!constantTimeEqual(suppliedCurr, activeExpectedPass)) {
+          return jsonOutput({
+            ok: false,
+            error: 'Sandi saat ini yang Anda masukkan tidak sesuai.'
+          });
+        }
+      }
+
+      if (settingsMode === 'followDashboard') {
+        if (!hasDashPass) {
+          return jsonOutput({
+            ok: false,
+            error: 'Sandi dashboard (ACCESS_PASSWORD) belum diatur sehingga sandi khusus pengaturan tetap diperlukan.'
+          });
+        }
+        settingsProps.deleteProperty('SETTINGS_PASSWORD');
+        invalidateScriptPropsCache();
+        if (existingCustomSettingsPass) {
+          appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+            action: 'Ubah Sandi Pengaturan',
+            sheetTarget: 'Pengaturan Sistem',
+            rowTarget: 'Script Properties (SETTINGS_PASSWORD)',
+            previousData: 'Sandi khusus pengaturan aktif',
+            newData: 'Mengikuti sandi masuk dashboard',
+            summary: 'Mengembalikan sandi masuk Pengaturan agar mengikuti sandi dashboard'
+          }]);
+        }
+        return jsonOutput({
+          ok: true,
+          settingsPasswordConfigured: false
+        });
+      }
+
+      var newSettingsPass = String(body.newPassword || '').trim();
+      if (newSettingsPass.length < 4 || newSettingsPass.length > 128) {
+        return jsonOutput({
+          ok: false,
+          error: 'Sandi pengaturan harus terdiri dari 4 hingga 128 karakter.'
+        });
+      }
+      settingsProps.setProperty('SETTINGS_PASSWORD', newSettingsPass);
+      invalidateScriptPropsCache();
+      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+        action: 'Ubah Sandi Pengaturan',
+        sheetTarget: 'Pengaturan Sistem',
+        rowTarget: 'Script Properties (SETTINGS_PASSWORD)',
+        previousData: existingCustomSettingsPass ? 'Sandi khusus pengaturan lama (disembunyikan)' : 'Mengikuti sandi dashboard / belum diatur',
+        newData: 'Sandi khusus pengaturan diperbarui (' + newSettingsPass.length + ' karakter)',
+        summary: 'Mengatur sandi khusus untuk membuka tab Pengaturan'
+      }]);
+      return jsonOutput({
+        ok: true,
+        settingsPasswordConfigured: true
+      });
+    }
+
+    if (body.action === 'updateAuthMode') {
+      var enableLogin = body.enabled !== false;
+      var authProps = PropertiesService.getScriptProperties();
+
+      if (!enableLogin) {
+        if (!authDisabled) {
+          var confirmPass = String(body.currentPassword || '');
+          var expectedForDisable = getConfiguredPassword();
+          if (!constantTimeEqual(confirmPass, expectedForDisable)) {
+            return jsonOutput({
+              ok: false,
+              error: 'Sandi saat ini yang Anda masukkan tidak sesuai.'
+            });
+          }
+        }
+        authProps.setProperty('AUTH_DISABLED', 'true');
+        invalidateScriptPropsCache();
+        if (!authDisabled) {
+          appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+            action: 'Pengaturan Login',
+            sheetTarget: 'Pengaturan Sistem',
+            rowTarget: 'Script Properties (AUTH_DISABLED)',
+            previousData: 'Fitur Login: Aktif (wajib sandi)',
+            newData: 'Fitur Login: Nonaktif (akses langsung)',
+            summary: 'Menonaktifkan fitur login sandi melalui menu Pengaturan Web App'
+          }]);
+        }
+        return jsonOutput({
+          ok: true,
+          loginEnabled: false
+        });
+      }
+
+      var currentConfiguredPass = getConfiguredPassword();
+      var needsPassSetup = !currentConfiguredPass || currentConfiguredPass === 'GANTI_SANDI_ANDA';
+      var suppliedNewPass = String(body.newPassword || '').trim();
+      var passChangedOnEnable = false;
+
+      if (needsPassSetup) {
+        if (!suppliedNewPass) {
+          return jsonOutput({
+            ok: false,
+            needsPasswordSetup: true,
+            error: 'Sandi masuk belum diatur di Apps Script. Buat sandi baru minimal 4 karakter untuk mengaktifkan login.'
+          });
+        }
+        if (suppliedNewPass.length < 4 || suppliedNewPass.length > 128 || suppliedNewPass === 'GANTI_SANDI_ANDA') {
+          return jsonOutput({
+            ok: false,
+            needsPasswordSetup: true,
+            error: 'Sandi baru harus terdiri dari 4 hingga 128 karakter.'
+          });
+        }
+        authProps.setProperty('ACCESS_PASSWORD', suppliedNewPass);
+        authProps.setProperty('SESSION_SECRET', Utilities.getUuid() + '-' + Utilities.getUuid());
+        passChangedOnEnable = true;
+      }
+
+      authProps.deleteProperty('AUTH_DISABLED');
+      invalidateScriptPropsCache();
+
+      var enMinutes = getConfiguredSessionMinutes(body.sessionDurationMinutes);
+      var enExpiresAt = Date.now() + enMinutes * 60 * 1000;
+      var enToken = signSessionToken(enExpiresAt);
+
+      if (authDisabled || passChangedOnEnable) {
+        appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+          action: 'Pengaturan Login',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (AUTH_DISABLED)',
+          previousData: 'Fitur Login: Nonaktif (akses langsung)',
+          newData: 'Fitur Login: Aktif (wajib sandi)' + (passChangedOnEnable ? ' · Sandi baru dibuat' : ''),
+          summary: 'Mengaktifkan kembali fitur login sandi melalui menu Pengaturan Web App'
+        }]);
+      }
+
+      return jsonOutput({
+        ok: true,
+        loginEnabled: true,
+        token: enToken,
+        expiresAt: enExpiresAt,
+        sessionDurationMinutes: enMinutes
+      });
+    }
+
+    if (body.action === 'changePassword') {
+      var currentPass = String(body.currentPassword || '');
+      var expectedPass = getConfiguredPassword();
+      if (!constantTimeEqual(currentPass, expectedPass)) {
+        return jsonOutput({
+          ok: false,
+          error: 'Sandi saat ini yang Anda masukkan tidak sesuai.'
+        });
+      }
+      var newPass = String(body.newPassword || '').trim();
+      if (newPass.length < 4 || newPass.length > 128 || newPass === 'GANTI_SANDI_ANDA') {
+        return jsonOutput({
+          ok: false,
+          error: 'Sandi baru harus terdiri dari 4 hingga 128 karakter.'
+        });
+      }
+      var props = PropertiesService.getScriptProperties();
+      props.setProperty('ACCESS_PASSWORD', newPass);
+      props.setProperty('SESSION_SECRET', Utilities.getUuid() + '-' + Utilities.getUuid());
+      invalidateScriptPropsCache();
+      var chMinutes = getConfiguredSessionMinutes(body.sessionDurationMinutes);
+      var nextExpiresAt = Date.now() + chMinutes * 60 * 1000;
+      var nextToken = signSessionToken(nextExpiresAt);
+      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+        action: 'Ubah Sandi',
+        sheetTarget: 'Pengaturan Sistem',
+        rowTarget: 'Script Properties (ACCESS_PASSWORD)',
+        previousData: 'Sandi akses lama (disembunyikan demi keamanan)',
+        newData: 'Sandi akses baru diperbarui (' + newPass.length + ' karakter)',
+        summary: 'Mengubah sandi masuk Web App dan merotasi token sesi aktif'
+      }]);
+      return jsonOutput({
+        ok: true,
+        token: nextToken,
+        expiresAt: nextExpiresAt,
+        sessionDurationMinutes: chMinutes
+      });
+    }
+
+    if (body.action === 'updateSessionDuration') {
+      var nextMinutes = normalizeSessionMinutes(body.minutes);
+      if (nextMinutes === null) {
+        return jsonOutput({
+          ok: false,
+          error: 'Durasi sesi harus antara 5 menit hingga 10080 menit (7 hari).'
+        });
+      }
+      var prevMinutes = getConfiguredSessionMinutes(null);
+      PropertiesService.getScriptProperties().setProperty('SESSION_TTL_MINUTES', String(nextMinutes));
+      invalidateScriptPropsCache();
+      var refreshedExpiresAt = Date.now() + nextMinutes * 60 * 1000;
+      var refreshedToken = signSessionToken(refreshedExpiresAt);
+      appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+        action: 'Ubah Durasi Sesi',
+        sheetTarget: 'Pengaturan Sistem',
+        rowTarget: 'Script Properties (SESSION_TTL_MINUTES)',
+        previousData: prevMinutes + ' menit',
+        newData: nextMinutes + ' menit',
+        summary: prevMinutes === nextMinutes
+          ? 'Menetapkan ulang durasi sesi logout otomatis (' + nextMinutes + ' menit)'
+          : 'Mengubah durasi sesi logout otomatis: ' + prevMinutes + ' menit -> ' + nextMinutes + ' menit'
+      }]);
+      return jsonOutput({
+        ok: true,
+        token: refreshedToken,
+        expiresAt: refreshedExpiresAt,
+        sessionDurationMinutes: nextMinutes
+      });
+    }
+
+    if (body.action === 'readAll') {
+      var ssRead = SpreadsheetApp.getActiveSpreadsheet();
+      return jsonOutput({
+        ok: true,
+        revision: computeDataRevision_(ssRead),
+        spreadsheetTitle: ssRead.getName(),
+        spreadsheetId: ssRead.getId(),
+        categoryRows: readSheetDisplayRows(ssRead, 'KATEGORI', 2),
+        expenseRows: readSheetDisplayRows(ssRead, 'input PENGELUARAN', 4),
+        incomeRows: readSheetDisplayRows(ssRead, 'input PEMASUKAN', 3),
+        logRows: readTopSheetDisplayRows(ssRead, LOG_SHEET_NAME, LOG_DATA_HEADERS.length, 201),
+        categoryIcons: getCategoryIconsMap()
+      });
+    }
+
+    if (body.action === 'addCategory') {
+      var ssCatAdd = SpreadsheetApp.getActiveSpreadsheet();
+      var catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
+      if (!catSheetAdd) {
+        return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
+      }
+      var newCatName = String(body.name || '').trim();
+      var newCatGuide = String(body.guide || '').trim();
+      if (!newCatName || newCatName.length > 80) {
+        return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
+      }
+      if (newCatGuide.length > 500) {
+        return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
+      }
+      var lastCatAdd = catSheetAdd.getLastRow();
+      var existingColA = lastCatAdd > 0 ? catSheetAdd.getRange(1, 1, lastCatAdd, 1).getDisplayValues() : [];
+      var lastNonEmptyCatRow = 0;
+      for (var caIdx = 0; caIdx < existingColA.length; caIdx++) {
+        var cCell = String(existingColA[caIdx][0] || '').trim();
+        if (cCell !== '') {
+          lastNonEmptyCatRow = caIdx + 1;
+          var cNorm = cCell.toLowerCase();
+          if (!(caIdx === 0 && (cNorm === 'kategori' || cNorm === 'category')) && cNorm === newCatName.toLowerCase()) {
+            return jsonOutput({ ok: false, error: 'Kategori "' + cCell + '" sudah ada di sheet KATEGORI.' });
+          }
+        }
+      }
+      if (lastNonEmptyCatRow === 0) {
+        catSheetAdd.getRange(1, 1, 1, 2).setValues([['kategori', 'keterangan kategori']]);
+        lastNonEmptyCatRow = 1;
+      }
+      var insertCatRow = lastNonEmptyCatRow + 1;
+      catSheetAdd.getRange(insertCatRow, 1, 1, 2).setValues([[newCatName, newCatGuide]]);
+      var newCatIcon = typeof body.iconKey === 'string' ? String(body.iconKey || '').trim() : '';
+      if (newCatIcon) {
+        setCategoryIconInProps(newCatName, newCatIcon, '', true);
+      }
+      appendLogDataEntries(ssCatAdd, [{
+        action: 'Tambah Kategori',
+        sheetTarget: catSheetAdd.getName(),
+        rowTarget: 'Baris ' + insertCatRow,
+        previousData: '(data baru)',
+        newData: 'Kategori: ' + newCatName + ' | Keterangan AI: ' + (newCatGuide || '(kosong)') + (newCatIcon ? ' | Icon: ' + newCatIcon : ''),
+        summary: 'Menambah kategori baru "' + newCatName + '"' + (newCatGuide ? ' beserta keterangan acuan AI' : '')
+      }]);
+      return jsonOutput({ ok: true, rowIndex: insertCatRow });
+    }
+
+    if (body.action === 'updateCategoryIcon') {
+      var iconCatName = String(body.name || '').trim();
+      if (!iconCatName || iconCatName.length > 80) {
+        return jsonOutput({ ok: false, error: 'Nama kategori tidak valid.' });
+      }
+      var nextIconVal = String(body.iconKey || '').trim().slice(0, 60);
+      var iconRes = setCategoryIconInProps(iconCatName, nextIconVal, '', true);
+      if (iconRes.prevIcon !== iconRes.nextIcon) {
+        appendLogDataEntries(SpreadsheetApp.getActiveSpreadsheet(), [{
+          action: 'Edit Kategori',
+          sheetTarget: 'KATEGORI (Icon)',
+          rowTarget: iconCatName,
+          previousData: 'Icon: ' + (iconRes.prevIcon || 'Otomatis'),
+          newData: 'Icon: ' + (iconRes.nextIcon || 'Otomatis'),
+          summary: 'Mengubah icon kategori "' + iconCatName + '": ' + (iconRes.prevIcon || 'Otomatis') + ' -> ' + (iconRes.nextIcon || 'Otomatis')
+        }]);
+      }
+      return jsonOutput({ ok: true });
+    }
+
+    if (body.action === 'updateCategory') {
+      var ssCatUpd = SpreadsheetApp.getActiveSpreadsheet();
+      var catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
+      if (!catSheetUpd) {
+        return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
+      }
+      var oldCatName = String(body.oldName || '').trim();
+      var updCatName = String(body.name || '').trim();
+      var updCatGuide = String(body.guide || '').trim();
+      if (!updCatName || updCatName.length > 80) {
+        return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
+      }
+      if (updCatGuide.length > 500) {
+        return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
+      }
+      var lastCatUpd = catSheetUpd.getLastRow();
+      if (lastCatUpd < 1) {
+        return jsonOutput({ ok: false, error: 'Data kategori belum tersedia di sheet KATEGORI.' });
+      }
+      var catCols = catSheetUpd.getRange(1, 1, lastCatUpd, 2).getDisplayValues();
+      var reqCatRow = Number(body.rowIndex);
+      var targetCatRow = 0;
+      if (isFinite(reqCatRow) && reqCatRow >= 1 && reqCatRow <= lastCatUpd) {
+        var rowAtReq = String(catCols[reqCatRow - 1][0] || '').trim();
+        if (!oldCatName || rowAtReq.toLowerCase() === oldCatName.toLowerCase()) {
+          targetCatRow = reqCatRow;
+        }
+      }
+      if (targetCatRow === 0 && oldCatName) {
+        for (var fIdx = 0; fIdx < catCols.length; fIdx++) {
+          var cand = String(catCols[fIdx][0] || '').trim();
+          if (cand && cand.toLowerCase() === oldCatName.toLowerCase()) {
+            targetCatRow = fIdx + 1;
+            break;
+          }
+        }
+      }
+      if (targetCatRow === 0) {
+        return jsonOutput({ ok: false, error: 'Kategori "' + oldCatName + '" tidak ditemukan di sheet KATEGORI.' });
+      }
+      for (var dIdx = 0; dIdx < catCols.length; dIdx++) {
+        if (dIdx + 1 === targetCatRow) continue;
+        var otherCat = String(catCols[dIdx][0] || '').trim();
+        var otherNorm = otherCat.toLowerCase();
+        if (dIdx === 0 && (otherNorm === 'kategori' || otherNorm === 'category')) continue;
+        if (otherCat && otherNorm === updCatName.toLowerCase()) {
+          return jsonOutput({ ok: false, error: 'Nama kategori "' + otherCat + '" sudah digunakan di baris lain.' });
+        }
+      }
+      var prevCatNameLog = String(catCols[targetCatRow - 1][0] || '').trim();
+      var prevCatGuideLog = String(catCols[targetCatRow - 1][1] || '').trim();
+      catSheetUpd.getRange(targetCatRow, 1, 1, 2).setValues([[updCatName, updCatGuide]]);
+
+      var syncedExpenseCount = 0;
+      if (body.syncExpenseRows === true && oldCatName && oldCatName !== updCatName) {
+        var expCatSheet = findSheet(ssCatUpd, 'input PENGELUARAN');
+        if (expCatSheet && expCatSheet.getLastRow() >= 2) {
+          var expRowsCount = expCatSheet.getLastRow() - 1;
+          var expCatRange = expCatSheet.getRange(2, 3, expRowsCount, 1);
+          var expCatValues = expCatRange.getValues();
+          var anyChanged = false;
+          for (var eIdx = 0; eIdx < expCatValues.length; eIdx++) {
+            var existingCatVal = String(expCatValues[eIdx][0] || '').trim();
+            if (existingCatVal.toLowerCase() === oldCatName.toLowerCase()) {
+              expCatValues[eIdx][0] = updCatName;
+              anyChanged = true;
+              syncedExpenseCount += 1;
+            }
+          }
+          if (anyChanged) {
+            expCatRange.setValues(expCatValues);
+          }
+        }
+      }
+      var hasExplicitIcon = typeof body.iconKey === 'string';
+      var iconSyncRes = setCategoryIconInProps(
+        updCatName,
+        hasExplicitIcon ? body.iconKey : '',
+        prevCatNameLog || oldCatName,
+        hasExplicitIcon
+      );
+      var catDiffs = [];
+      if (prevCatNameLog !== updCatName) {
+        catDiffs.push('Nama: "' + prevCatNameLog + '" -> "' + updCatName + '"');
+      }
+      if (prevCatGuideLog !== updCatGuide) {
+        catDiffs.push('Keterangan AI: "' + (prevCatGuideLog || '(kosong)') + '" -> "' + (updCatGuide || '(kosong)') + '"');
+      }
+      if (hasExplicitIcon && iconSyncRes.prevIcon !== iconSyncRes.nextIcon) {
+        catDiffs.push('Icon: ' + (iconSyncRes.prevIcon || 'Otomatis') + ' -> ' + (iconSyncRes.nextIcon || 'Otomatis'));
+      }
+      if (syncedExpenseCount > 0) {
+        catDiffs.push('Menyesuaikan ' + syncedExpenseCount + ' baris pada input PENGELUARAN');
+      }
+      appendLogDataEntries(ssCatUpd, [{
+        action: 'Edit Kategori',
+        sheetTarget: catSheetUpd.getName() + (syncedExpenseCount > 0 ? ' + input PENGELUARAN' : ''),
+        rowTarget: 'Baris ' + targetCatRow + (syncedExpenseCount > 0 ? ' (+' + syncedExpenseCount + ' transaksi)' : ''),
+        previousData: 'Kategori: ' + prevCatNameLog + ' | Keterangan AI: ' + (prevCatGuideLog || '(kosong)') + (iconSyncRes.prevIcon ? ' | Icon: ' + iconSyncRes.prevIcon : ''),
+        newData: 'Kategori: ' + updCatName + ' | Keterangan AI: ' + (updCatGuide || '(kosong)') + (iconSyncRes.nextIcon ? ' | Icon: ' + iconSyncRes.nextIcon : ''),
+        summary: catDiffs.length > 0 ? catDiffs.join('; ') : 'Menyimpan ulang kategori "' + updCatName + '" tanpa perubahan isi'
+      }]);
+      return jsonOutput({
+        ok: true,
+        rowIndex: targetCatRow,
+        updatedTransactionsCount: syncedExpenseCount
+      });
+    }
+
+    if (body.action === 'parseTransactions') {
+      return handleParseTransactions(body);
+    }
+
+    if (body.action === 'restoreFromLog') {
+      return handleRestoreFromLog_(SpreadsheetApp.getActiveSpreadsheet(), body);
+    }
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = findSheet(ss, body.sheetTitle);
+    if (!sheet) {
+      return jsonOutput({ ok: false, error: 'Sheet tidak ditemukan: ' + body.sheetTitle });
+    }
+    var sheetLower = sheet.getName().toLowerCase();
+    var isExpense = sheetLower.indexOf('pengeluaran') !== -1;
+    var isIncome = sheetLower.indexOf('pemasukan') !== -1;
+    if (!isExpense && !isIncome) {
+      return jsonOutput({ ok: false, error: 'Sheet tujuan tidak diizinkan: ' + body.sheetTitle });
+    }
+
+    if (body.action === 'append') {
+      if (!Array.isArray(body.rows) || body.rows.length === 0 || body.rows.length > 500) {
+        return jsonOutput({
+          ok: false,
+          error: 'Daftar baris transaksi tidak valid atau kosong (maksimal 500 baris per simpan).'
+        });
+      }
+      appendTransactionsToSheet_(ss, sheet.getName(), body.rows, isExpense, formatWebAppendSource_(body.sourceApi));
+    } else if (body.action === 'update') {
+      var updateRowIdx = Number(body.rowIndex);
+      if (!isFinite(updateRowIdx) || Math.floor(updateRowIdx) !== updateRowIdx || updateRowIdx < 2 || updateRowIdx > sheet.getMaxRows()) {
+        return jsonOutput({
+          ok: false,
+          error: 'Nomor baris (rowIndex) tidak valid untuk diperbarui (minimal baris 2).'
+        });
+      }
+      if (!Array.isArray(body.row)) {
+        return jsonOutput({ ok: false, error: 'Data baris untuk pembaruan tidak valid.' });
+      }
+      var prevRowDisp = sheet.getRange(updateRowIdx, 1, 1, isExpense ? 4 : 3).getDisplayValues()[0] || [];
+      var oldDateDisp = String(prevRowDisp[0] || '').trim();
+      var oldDateNorm = normalizeLogDate(oldDateDisp);
+      var oldDesc = String(prevRowDisp[1] || '').trim();
+      var oldCat = isExpense ? String(prevRowDisp[2] || '').trim() : '';
+      var oldAmt = parseLogAmount(prevRowDisp[isExpense ? 3 : 2]);
+
+      var rowVal = parseRowValues(body.row, isExpense);
+      sheet.getRange(updateRowIdx, 1, 1, rowVal.length).setValues([rowVal]);
+
+      var newDateNorm = normalizeLogDate(body.row[0]) || String(body.row[0] || '').trim();
+      var newDesc = String(body.row[1] || '').trim();
+      var newCat = isExpense ? String(body.row[2] || '').trim() : '';
+      var newAmt = Math.round(Number(body.row[isExpense ? 3 : 2]) || 0);
+
+      var txDiffs = [];
+      if ((oldDateNorm || oldDateDisp) !== newDateNorm) {
+        txDiffs.push('Tanggal: ' + (oldDateNorm || oldDateDisp || '(kosong)') + ' -> ' + (newDateNorm || '(kosong)'));
+      }
+      if (oldDesc !== newDesc) {
+        txDiffs.push('Keterangan: "' + (oldDesc || '(kosong)') + '" -> "' + (newDesc || '(kosong)') + '"');
+      }
+      if (isExpense && oldCat !== newCat) {
+        txDiffs.push('Kategori: "' + (oldCat || '(kosong)') + '" -> "' + (newCat || '(kosong)') + '"');
+      }
+      if (oldAmt !== newAmt) {
+        txDiffs.push('Nominal: ' + formatLogCurrency(oldAmt) + ' -> ' + formatLogCurrency(newAmt));
+      }
+
+      appendLogDataEntries(ss, [{
+        action: 'Edit Transaksi',
+        sheetTarget: sheet.getName(),
+        rowTarget: 'Baris ' + updateRowIdx,
+        previousData: formatTxLogSnapshot(isExpense, oldDateNorm || oldDateDisp, oldDesc, oldCat, oldAmt),
+        newData: formatTxLogSnapshot(isExpense, newDateNorm, newDesc, newCat, newAmt),
+        summary: txDiffs.length > 0 ? txDiffs.join('; ') : 'Menyimpan ulang baris ' + updateRowIdx + ' tanpa perubahan nilai'
+      }]);
+    } else if (body.action === 'delete') {
+      var deleteRowIdx = Number(body.rowIndex);
+      if (!isFinite(deleteRowIdx) || Math.floor(deleteRowIdx) !== deleteRowIdx || deleteRowIdx < 2 || deleteRowIdx > sheet.getLastRow()) {
+        return jsonOutput({
+          ok: false,
+          error: 'Nomor baris (rowIndex) tidak valid untuk dihapus (minimal baris 2).'
+        });
+      }
+      var delRowDisp = sheet.getRange(deleteRowIdx, 1, 1, isExpense ? 4 : 3).getDisplayValues()[0] || [];
+      var delDateDisp = normalizeLogDate(delRowDisp[0]) || String(delRowDisp[0] || '').trim();
+      var delDesc = String(delRowDisp[1] || '').trim();
+      var delCat = isExpense ? String(delRowDisp[2] || '').trim() : '';
+      var delAmt = parseLogAmount(delRowDisp[isExpense ? 3 : 2]);
+
+      sheet.deleteRow(deleteRowIdx);
+
+      appendLogDataEntries(ss, [{
+        action: 'Hapus Transaksi',
+        sheetTarget: sheet.getName(),
+        rowTarget: 'Baris ' + deleteRowIdx,
+        previousData: formatTxLogSnapshot(isExpense, delDateDisp, delDesc, delCat, delAmt),
+        newData: '(dihapus)',
+        summary: 'Menghapus transaksi ' + (isExpense ? 'pengeluaran' : 'pemasukan') + ' (' + (delDesc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(delAmt) + ')'
+      }]);
+    } else {
+      return jsonOutput({ ok: false, error: 'Aksi tidak dikenal: ' + body.action });
+    }
+
+    return jsonOutput({ ok: true });
+  } catch (err) {
+    return jsonOutput({
+      ok: false,
+      error: 'Kesalahan di Google Apps Script: ' + String((err && err.message) || err || 'Unknown error')
+    });
+  }
+}
