@@ -109,6 +109,8 @@ export interface DraftTransaction {
   description: string;
   aiNote?: string;
   aiModel?: string;
+  aiOriginalCategory?: string;
+  aiSourceText?: string;
 }
 
 export type PeriodPreset =

@@ -7,7 +7,17 @@ import {
 export interface AppsScriptResponse {
   ok?: boolean;
   unauthorized?: boolean;
+  conflict?: boolean;
+  busy?: boolean;
   error?: string;
+}
+
+export class AppsScriptConflictError extends Error {
+  readonly isConflict = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'AppsScriptConflictError';
+  }
 }
 
 export function resolveActiveAppsScriptUrl(overrideUrl?: string): string {

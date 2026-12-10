@@ -484,8 +484,16 @@ function getWebNotifHeader_(actionName, count) {
       ? '➕ <b>' + count + ' Transaksi Baru (Web App)</b>'
       : '➕ <b>Transaksi Baru (Web App)</b>';
   }
-  if (actionName === 'Edit Transaksi') return '✏️ <b>Transaksi Diedit (Web App)</b>';
-  if (actionName === 'Hapus Transaksi') return '🗑 <b>Transaksi Dihapus (Web App)</b>';
+  if (actionName === 'Edit Transaksi') {
+    return count > 1
+      ? '✏️ <b>' + count + ' Transaksi Diedit (Web App)</b>'
+      : '✏️ <b>Transaksi Diedit (Web App)</b>';
+  }
+  if (actionName === 'Hapus Transaksi') {
+    return count > 1
+      ? '🗑 <b>' + count + ' Transaksi Dihapus (Web App)</b>'
+      : '🗑 <b>Transaksi Dihapus (Web App)</b>';
+  }
   if (actionName === 'Tambah Kategori') return '🏷 <b>Kategori Baru (Web App)</b>';
   if (actionName === 'Edit Kategori') return '🏷 <b>Kategori Diperbarui (Web App)</b>';
   if (actionName === 'Pulihkan Data') return '♻️ <b>Data Dipulihkan (Web App)</b>';
@@ -1233,6 +1241,182 @@ function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema,
   return { ok: false, error: lastError };
 }
 
+var CORRECTION_FILLER_WORDS_GAS_ = {
+  buat: 1, untuk: 1, ke: 1, dari: 1, di: 1, pada: 1, sama: 1, dengan: 1,
+  dan: 1, atau: 1, yang: 1, yg: 1, beli: 1, jajan: 1, makan: 1, minum: 1,
+  bayar: 1, kasih: 1, transfer: 1, tf: 1, kirim: 1, isi: 1, nya: 1,
+  hari: 1, ini: 1, kemarin: 1, tadi: 1, barusan: 1, nominal: 1,
+  rp: 1, idr: 1, rb: 1, ribu: 1, jt: 1, juta: 1
+};
+
+function guideAlreadyContainsKeywordGas_(guide, keyword) {
+  var cleanGuide = String(guide || '').trim();
+  var cleanKw = String(keyword || '').trim().toLowerCase();
+  if (!cleanGuide || !cleanKw) return false;
+  var parts = cleanGuide.split(/[,;/|\n•]+/);
+  for (var i = 0; i < parts.length; i++) {
+    if (String(parts[i] || '').trim().toLowerCase() === cleanKw) return true;
+  }
+  var escaped = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^a-z0-9])' + escaped + '(?:$|[^a-z0-9])', 'i').test(cleanGuide);
+}
+
+function suggestCategoryKeywordFromCorrectionGas_(item, rules, sourceText) {
+  if (!item || item.type === 'pemasukan') return '';
+  var origCat = String(item.aiOriginalCategory || '').trim();
+  var nextCat = String(item.category || '').trim();
+  if (!origCat || !nextCat || origCat.toLowerCase() === nextCat.toLowerCase()) {
+    return '';
+  }
+
+  var rawText = String(item.description || sourceText || '')
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta|rupiah|rp)?\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!rawText) return '';
+
+  var ruleList = Array.isArray(rules) ? rules : [];
+  var targetRule = null;
+  var origRule = null;
+  for (var i = 0; i < ruleList.length; i++) {
+    var rNameNorm = String((ruleList[i] && ruleList[i].name) || '').trim().toLowerCase();
+    if (!targetRule && rNameNorm === nextCat.toLowerCase()) targetRule = ruleList[i];
+    if (!origRule && rNameNorm === origCat.toLowerCase()) origRule = ruleList[i];
+  }
+  var targetGuide = (targetRule && targetRule.guide) || '';
+
+  // 1. Prioritaskan deteksi nama/sapaan penerima (mis. "bak ida", "bapak wawan", "bu siti")
+  var honorificMatch = rawText.match(
+    /(?:^|\s)((?:bapak|pak|ibu|bu|mbak|bak|mas|abang|bang|om|tante|kak|adek|adik|dek|ustadz|ustad|haji|hj)\s+[a-z][a-z'.-]{1,24}(?:\s+[a-z][a-z'.-]{1,24})?)/i
+  );
+  if (honorificMatch && honorificMatch[1]) {
+    var candidatePerson = String(honorificMatch[1]).trim();
+    if (!guideAlreadyContainsKeywordGas_(targetGuide, candidatePerson)) {
+      return candidatePerson;
+    }
+    return '';
+  }
+
+  // 2. Saring kata dari kategori asal AI + kata pengisi agar kata umum tidak ikut terbawa
+  var origTokens = {};
+  var origSource = (origRule ? (origRule.name + ' ' + (origRule.guide || '')) : origCat)
+    .toLowerCase()
+    .split(/[^a-z0-9]+/);
+  for (var t = 0; t < origSource.length; t++) {
+    if (origSource[t] && origSource[t].length >= 2) {
+      origTokens[origSource[t]] = true;
+    }
+  }
+
+  var rawParts = rawText.split(/\s+/);
+  var distinctiveWords = [];
+  for (var w = 0; w < rawParts.length; w++) {
+    var cleanedWord = rawParts[w].replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '');
+    if (!cleanedWord) continue;
+    var lw = cleanedWord.toLowerCase();
+    if (lw.length >= 2 && !CORRECTION_FILLER_WORDS_GAS_[lw] && !origTokens[lw]) {
+      distinctiveWords.push(cleanedWord);
+    }
+  }
+
+  if (distinctiveWords.length === 0) {
+    return '';
+  }
+
+  var candidatePhrase = distinctiveWords.slice(0, 3).join(' ').trim();
+  if (!candidatePhrase || guideAlreadyContainsKeywordGas_(targetGuide, candidatePhrase)) {
+    return '';
+  }
+  return candidatePhrase;
+}
+
+function appendCategoryKeywordsCore_(ss, sheetTitle, categoryName, rawKeywords, statusSource) {
+  var catSheetKw = findSheet(ss, sheetTitle || 'KATEGORI');
+  if (!catSheetKw) {
+    ensureRequiredSheetsAndColumns_(ss);
+    catSheetKw = findSheet(ss, sheetTitle || 'KATEGORI');
+  }
+  if (!catSheetKw) {
+    return { ok: false, error: 'Sheet KATEGORI tidak ditemukan.' };
+  }
+  var kwCatName = String(categoryName || '').trim();
+  var keywordsArr = Array.isArray(rawKeywords) ? rawKeywords : [];
+  if (!kwCatName || keywordsArr.length === 0) {
+    return { ok: false, error: 'Nama kategori dan kata kunci wajib diisi.' };
+  }
+  var lastCatKw = catSheetKw.getLastRow();
+  if (lastCatKw < 1) {
+    return { ok: false, error: 'Data kategori belum tersedia di sheet KATEGORI.' };
+  }
+  var kwCols = catSheetKw.getRange(1, 1, lastCatKw, 2).getDisplayValues();
+  var targetKwRow = 0;
+  for (var kwR = 0; kwR < kwCols.length; kwR++) {
+    var kwCellName = String(kwCols[kwR][0] || '').trim();
+    if (kwCellName && kwCellName.toLowerCase() === kwCatName.toLowerCase()) {
+      targetKwRow = kwR + 1;
+      break;
+    }
+  }
+  if (targetKwRow === 0) {
+    return { ok: false, error: 'Kategori "' + kwCatName + '" tidak ditemukan di sheet KATEGORI.' };
+  }
+
+  var actualKwCatName = String(kwCols[targetKwRow - 1][0] || '').trim();
+  var prevKwGuide = String(kwCols[targetKwRow - 1][1] || '').trim();
+  var existingParts = prevKwGuide
+    ? prevKwGuide.split(/[,;/|\n•]+/).map(function(p) { return p.trim().toLowerCase(); }).filter(Boolean)
+    : [];
+  var addedKeywords = [];
+  var nextKwGuide = prevKwGuide;
+  for (var ki = 0; ki < keywordsArr.length; ki++) {
+    var candKw = String(keywordsArr[ki] || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80);
+    if (!candKw) continue;
+    var candLower = candKw.toLowerCase();
+    var alreadyExists = existingParts.indexOf(candLower) !== -1;
+    if (!alreadyExists && prevKwGuide) {
+      var escapedCand = candLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp('(?:^|[^a-z0-9])' + escapedCand + '(?:$|[^a-z0-9])', 'i').test(prevKwGuide)) {
+        alreadyExists = true;
+      }
+    }
+    if (alreadyExists) continue;
+    var candidateMerged = nextKwGuide ? (nextKwGuide + ', ' + candKw) : candKw;
+    if (candidateMerged.length > 500) break;
+    nextKwGuide = candidateMerged;
+    existingParts.push(candLower);
+    addedKeywords.push(candKw);
+  }
+
+  if (addedKeywords.length === 0) {
+    return {
+      ok: true,
+      rowIndex: targetKwRow,
+      categoryName: actualKwCatName,
+      updatedGuide: prevKwGuide,
+      addedKeywords: []
+    };
+  }
+
+  catSheetKw.getRange(targetKwRow, 1, 1, 2).setValues([[actualKwCatName, nextKwGuide]]);
+  appendLogDataEntries(ss, [{
+    action: 'Edit Kategori',
+    sheetTarget: catSheetKw.getName(),
+    rowTarget: 'Baris ' + targetKwRow,
+    previousData: 'Kategori: ' + actualKwCatName + ' | Keterangan AI: ' + (prevKwGuide || '(kosong)'),
+    newData: 'Kategori: ' + actualKwCatName + ' | Keterangan AI: ' + nextKwGuide,
+    summary: 'Menambah kata kunci otomatis "' + addedKeywords.join(', ') + '" ke keterangan kategori "' + actualKwCatName + '"',
+    statusSource: statusSource || 'Berhasil · Web App'
+  }]);
+
+  return {
+    ok: true,
+    rowIndex: targetKwRow,
+    categoryName: actualKwCatName,
+    updatedGuide: nextKwGuide,
+    addedKeywords: addedKeywords
+  };
+}
+
 function readCategoryRulesFromSheet_(ss) {
   var rows = readSheetDisplayRows(ss, 'KATEGORI', 2);
   var rules = [];
@@ -1699,6 +1883,7 @@ function buildTelegramPreviewMessage_(items, usedApi) {
   var incTotal = 0;
   var expCount = 0;
   var incCount = 0;
+  var pendingLearnCount = 0;
   var lines = ['📋 <b>Pratinjau Transaksi</b>', ''];
 
   for (var i = 0; i < items.length; i++) {
@@ -1717,6 +1902,12 @@ function buildTelegramPreviewMessage_(items, usedApi) {
       '   ' + badge + ' · <b>' + escapeTelegramHtml_(formatLogCurrency(item.amount)) + '</b>',
       '   📅 ' + escapeTelegramHtml_(item.date) + (isInc ? '' : ' · 🏷 ' + escapeTelegramHtml_(item.category || 'Lainnya'))
     ];
+    if (!isInc && item.pendingLearnKeyword && item.category) {
+      pendingLearnCount += 1;
+      entryLines.push(
+        '   🧠 <i>Otomatis tambah ke keterangan "' + escapeTelegramHtml_(item.category) + '": <code>' + escapeTelegramHtml_(item.pendingLearnKeyword) + '</code></i>'
+      );
+    }
     var block = entryLines.join('\n');
     if (lines.join('\n').length + block.length > 3300) {
       lines.push('<i>...dan ' + (items.length - i) + ' item lainnya (tetap ikut tersimpan)</i>');
@@ -1733,6 +1924,9 @@ function buildTelegramPreviewMessage_(items, usedApi) {
   if (incCount > 0) {
     lines.push('• Pemasukan (' + incCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
   }
+  if (pendingLearnCount > 0) {
+    lines.push('🏷 Kata kunci baru di atas akan otomatis disimpan ke keterangan kategori saat Anda ketuk <b>Simpan</b>.');
+  }
   if (usedApi) {
     lines.push('🤖 Model AI: <i>' + escapeTelegramHtml_(usedApi) + '</i>');
   }
@@ -1741,7 +1935,7 @@ function buildTelegramPreviewMessage_(items, usedApi) {
   return lines.join('\n');
 }
 
-function buildTelegramSavedMessage_(items) {
+function buildTelegramSavedMessage_(items, learnedUpdates) {
   var expTotal = 0;
   var incTotal = 0;
   var lines = ['✅ <b>Tersimpan ke Google Sheets</b>', ''];
@@ -1765,6 +1959,18 @@ function buildTelegramSavedMessage_(items) {
   lines.push('');
   if (expTotal > 0) lines.push('🔴 Total Pengeluaran: <b>' + escapeTelegramHtml_(formatLogCurrency(expTotal)) + '</b>');
   if (incTotal > 0) lines.push('🟢 Total Pemasukan: <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
+
+  if (Array.isArray(learnedUpdates) && learnedUpdates.length > 0) {
+    lines.push('');
+    lines.push('🏷 <b>Keterangan Kategori (Kolom B) Otomatis Diperbarui:</b>');
+    for (var lIdx = 0; lIdx < learnedUpdates.length; lIdx++) {
+      var lu = learnedUpdates[lIdx];
+      if (lu && lu.categoryName && Array.isArray(lu.addedKeywords) && lu.addedKeywords.length > 0) {
+        lines.push('• <b>' + escapeTelegramHtml_(lu.categoryName) + '</b> + <code>' + escapeTelegramHtml_(lu.addedKeywords.join(', ')) + '</code>');
+      }
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -2668,9 +2874,11 @@ function handleTelegramCallbackQuery_(botToken, cq) {
         var nextDate = modTx.dateIso;
         var nextCat = modTx.cat;
         var diffLabel = '';
+        var catRulesForLearn = null;
         if (op === 'tx_sc') {
           var catIdx = Number(parts[5]);
           var catList = readCategoryRulesFromSheet_(ss);
+          catRulesForLearn = catList;
           if (!catList[catIdx]) {
             answerCqSafe_(botToken, cqId, 'Kategori tidak ditemukan.', true);
             return;
@@ -2694,10 +2902,35 @@ function handleTelegramCallbackQuery_(botToken, cq) {
           summary: diffLabel,
           statusSource: 'Berhasil · Bot Telegram'
         }]);
-        answerCqSafe_(botToken, cqId, 'Perubahan disimpan!');
+
+        var savedLearnNotice = '';
+        if (op === 'tx_sc' && txKind === 'E' && modTx.cat && nextCat && modTx.cat.toLowerCase() !== nextCat.toLowerCase()) {
+          var txLearnKw = suggestCategoryKeywordFromCorrectionGas_(
+            {
+              type: 'pengeluaran',
+              description: modTx.desc,
+              category: nextCat,
+              aiOriginalCategory: modTx.cat
+            },
+            catRulesForLearn || readCategoryRulesFromSheet_(ss),
+            modTx.desc
+          );
+          if (txLearnKw) {
+            var txLearnRes = appendCategoryKeywordsCore_(ss, 'KATEGORI', nextCat, [txLearnKw], 'Berhasil · Bot Telegram');
+            if (txLearnRes.ok && Array.isArray(txLearnRes.addedKeywords) && txLearnRes.addedKeywords.length > 0) {
+              savedLearnNotice = '🏷 Keterangan "<b>' + escapeTelegramHtml_(txLearnRes.categoryName || nextCat) + '</b>" otomatis ditambah: <code>' + escapeTelegramHtml_(txLearnRes.addedKeywords.join(', ')) + '</code>\n\n';
+            }
+          }
+        }
+
+        answerCqSafe_(botToken, cqId, savedLearnNotice ? 'Kategori & keterangan diperbarui!' : 'Perubahan disimpan!');
         var refreshedTx = readSingleSavedTx_(ss, txKind, txRow);
         if (refreshedTx) {
-          renderInteractivePayload_(botToken, chatId, messageId, buildSavedTxDetailPayload_(chatId, refreshedTx, modFilter, modPage));
+          var detailPayload = buildSavedTxDetailPayload_(chatId, refreshedTx, modFilter, modPage);
+          if (savedLearnNotice) {
+            detailPayload.text = savedLearnNotice + detailPayload.text;
+          }
+          renderInteractivePayload_(botToken, chatId, messageId, detailPayload);
         }
       } finally {
         modLock.releaseLock();
@@ -2861,9 +3094,12 @@ function handleTelegramCallbackQuery_(botToken, cq) {
           tgtItem.type = 'pengeluaran';
           var dRules = readCategoryRulesFromSheet_(ss);
           tgtItem.category = (dRules[0] && dRules[0].name) || 'Lainnya';
+          tgtItem.aiOriginalCategory = tgtItem.aiOriginalCategory || tgtItem.category;
+          tgtItem.pendingLearnKeyword = '';
         } else {
           tgtItem.type = 'pemasukan';
           tgtItem.category = '';
+          tgtItem.pendingLearnKeyword = '';
         }
         cache.put(cacheKey, JSON.stringify(draft), 900);
         answerCqSafe_(botToken, cqId, 'Tipe transaksi diubah.');
@@ -2878,9 +3114,21 @@ function handleTelegramCallbackQuery_(botToken, cq) {
           answerCqSafe_(botToken, cqId, 'Kategori tidak ditemukan.');
           return;
         }
-        draft.items[itemIdx].category = dCatRules[dCatIdx].name;
+        var targetDraftItem = draft.items[itemIdx];
+        if (!targetDraftItem.aiOriginalCategory && targetDraftItem.type === 'pengeluaran') {
+          targetDraftItem.aiOriginalCategory = targetDraftItem.category || '';
+        }
+        targetDraftItem.category = dCatRules[dCatIdx].name;
+        targetDraftItem.pendingLearnKeyword = suggestCategoryKeywordFromCorrectionGas_(
+          targetDraftItem,
+          dCatRules,
+          draft.sourceText
+        );
         cache.put(cacheKey, JSON.stringify(draft), 900);
-        answerCqSafe_(botToken, cqId, 'Kategori diubah ke ' + dCatRules[dCatIdx].name);
+        var cqMsg = targetDraftItem.pendingLearnKeyword
+          ? 'Kategori diubah ke ' + dCatRules[dCatIdx].name + ' (+kata kunci: ' + targetDraftItem.pendingLearnKeyword + ')'
+          : 'Kategori diubah ke ' + dCatRules[dCatIdx].name;
+        answerCqSafe_(botToken, cqId, cqMsg);
         renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
         return;
       }
@@ -2969,11 +3217,66 @@ function handleTelegramCallbackQuery_(botToken, cq) {
     }
 
     var tgSaveSource = formatChannelAiSource_('Bot Telegram', draft.usedApi);
-    if (expenseRows.length > 0) {
-      appendTransactionsToSheet_(ss, 'input PENGELUARAN', expenseRows, true, tgSaveSource);
+    var tgSaveLock = LockService.getScriptLock();
+    try {
+      tgSaveLock.waitLock(8000);
+    } catch (eTgSaveLock) {
+      answerCqSafe_(botToken, cqId, 'Server sedang sibuk memproses data lain. Coba ketuk Simpan lagi.', true);
+      return;
     }
-    if (incomeRows.length > 0) {
-      appendTransactionsToSheet_(ss, 'input PEMASUKAN', incomeRows, false, tgSaveSource);
+    var learnedUpdates = [];
+    try {
+      if (expenseRows.length > 0) {
+        appendTransactionsToSheet_(ss, 'input PENGELUARAN', expenseRows, true, tgSaveSource);
+      }
+      if (incomeRows.length > 0) {
+        appendTransactionsToSheet_(ss, 'input PEMASUKAN', incomeRows, false, tgSaveSource);
+      }
+
+      var learnRules = null;
+      var learnedByCat = {};
+      var learnedCatOrder = [];
+      for (var lIdx = 0; lIdx < draft.items.length; lIdx++) {
+        var lItem = draft.items[lIdx];
+        if (!lItem || lItem.type === 'pemasukan') continue;
+        var origCatL = String(lItem.aiOriginalCategory || '').trim();
+        var nextCatL = String(lItem.category || '').trim();
+        if (!origCatL || !nextCatL || origCatL.toLowerCase() === nextCatL.toLowerCase()) continue;
+        if (!learnRules) {
+          learnRules = readCategoryRulesFromSheet_(ss);
+        }
+        var kwToLearn = String(
+          lItem.pendingLearnKeyword ||
+          suggestCategoryKeywordFromCorrectionGas_(lItem, learnRules, draft.sourceText)
+        ).trim();
+        if (!kwToLearn) continue;
+        if (!learnedByCat[nextCatL]) {
+          learnedByCat[nextCatL] = [];
+          learnedCatOrder.push(nextCatL);
+        }
+        if (learnedByCat[nextCatL].indexOf(kwToLearn) === -1) {
+          learnedByCat[nextCatL].push(kwToLearn);
+        }
+      }
+
+      for (var lcIdx = 0; lcIdx < learnedCatOrder.length; lcIdx++) {
+        var targetCatLearn = learnedCatOrder[lcIdx];
+        var kwRes = appendCategoryKeywordsCore_(
+          ss,
+          'KATEGORI',
+          targetCatLearn,
+          learnedByCat[targetCatLearn],
+          'Berhasil · Bot Telegram'
+        );
+        if (kwRes.ok && Array.isArray(kwRes.addedKeywords) && kwRes.addedKeywords.length > 0) {
+          learnedUpdates.push({
+            categoryName: kwRes.categoryName || targetCatLearn,
+            addedKeywords: kwRes.addedKeywords
+          });
+        }
+      }
+    } finally {
+      tgSaveLock.releaseLock();
     }
 
     answerCqSafe_(botToken, cqId, 'Berhasil disimpan ke Google Sheets!');
@@ -2982,7 +3285,7 @@ function handleTelegramCallbackQuery_(botToken, cq) {
         botToken,
         chatId,
         messageId,
-        buildTelegramSavedMessage_(draft.items),
+        buildTelegramSavedMessage_(draft.items, learnedUpdates),
         {
           inline_keyboard: [[
             { text: '📊 Ringkasan Hari Ini', callback_data: 'm_sum:today' },
@@ -3038,6 +3341,13 @@ function handleTelegramStateInput_(botToken, chatId, ss, rawText, state) {
         return;
       }
       item.description = cleanDsc;
+      if (item.type !== 'pemasukan' && item.aiOriginalCategory && item.aiOriginalCategory.toLowerCase() !== String(item.category || '').toLowerCase()) {
+        item.pendingLearnKeyword = suggestCategoryKeywordFromCorrectionGas_(
+          item,
+          readCategoryRulesFromSheet_(ss),
+          draft.sourceText
+        );
+      }
     } else if (state.field === 'dt') {
       var parsedDt = parseIndonesianDateInput_(rawText, ss);
       if (!parsedDt) {
@@ -3320,11 +3630,25 @@ function handleTelegramUpdate_(update, e, isPolling) {
   }
 
   var draftId = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  var draftItems = [];
+  for (var di = 0; di < parseRes.transactions.length; di++) {
+    var srcItem = parseRes.transactions[di];
+    draftItems.push({
+      type: srcItem.type,
+      date: srcItem.date,
+      description: srcItem.description,
+      category: srcItem.category,
+      amount: srcItem.amount,
+      note: srcItem.note || '',
+      aiOriginalCategory: srcItem.type === 'pengeluaran' ? (srcItem.category || '') : ''
+    });
+  }
   var draftPayload = {
     chatId: chatId,
     createdAt: Date.now(),
     usedApi: parseRes.usedApi || '',
-    items: parseRes.transactions
+    sourceText: noteToParse,
+    items: draftItems
   };
   CacheService.getScriptCache().put('TG_DRAFT_' + draftId, JSON.stringify(draftPayload), 900);
 
@@ -4336,189 +4660,223 @@ function doPost(e) {
       });
     }
 
-    if (body.action === 'addCategory') {
-      var ssCatAdd = getTargetSpreadsheet_();
-      var catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
-      if (!catSheetAdd) {
-        ensureRequiredSheetsAndColumns_(ssCatAdd);
-        catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
+    if (body.action === 'addCategory' || body.action === 'updateCategoryIcon' || body.action === 'updateCategory' || body.action === 'appendCategoryKeywords') {
+      var catLock = LockService.getScriptLock();
+      try {
+        catLock.waitLock(8000);
+      } catch (eCatLock) {
+        return jsonOutput({
+          ok: false,
+          busy: true,
+          error: 'Server sedang sibuk memproses perubahan lain. Silakan coba lagi sebentar.'
+        });
       }
-      if (!catSheetAdd) {
-        return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
-      }
-      var newCatName = String(body.name || '').trim();
-      var newCatGuide = String(body.guide || '').trim();
-      if (!newCatName || newCatName.length > 80) {
-        return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
-      }
-      if (newCatGuide.length > 500) {
-        return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
-      }
-      var lastCatAdd = catSheetAdd.getLastRow();
-      var existingColA = lastCatAdd > 0 ? catSheetAdd.getRange(1, 1, lastCatAdd, 1).getDisplayValues() : [];
-      var lastNonEmptyCatRow = 0;
-      for (var caIdx = 0; caIdx < existingColA.length; caIdx++) {
-        var cCell = String(existingColA[caIdx][0] || '').trim();
-        if (cCell !== '') {
-          lastNonEmptyCatRow = caIdx + 1;
-          var cNorm = cCell.toLowerCase();
-          if (!(caIdx === 0 && (cNorm === 'kategori' || cNorm === 'category')) && cNorm === newCatName.toLowerCase()) {
-            return jsonOutput({ ok: false, error: 'Kategori "' + cCell + '" sudah ada di sheet KATEGORI.' });
+      try {
+        if (body.action === 'addCategory') {
+          var ssCatAdd = getTargetSpreadsheet_();
+          var catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
+          if (!catSheetAdd) {
+            ensureRequiredSheetsAndColumns_(ssCatAdd);
+            catSheetAdd = findSheet(ssCatAdd, body.sheetTitle || 'KATEGORI');
           }
-        }
-      }
-      if (lastNonEmptyCatRow === 0) {
-        catSheetAdd.getRange(1, 1, 1, 2).setValues([['kategori', 'keterangan kategori']]);
-        lastNonEmptyCatRow = 1;
-      }
-      var insertCatRow = lastNonEmptyCatRow + 1;
-      catSheetAdd.getRange(insertCatRow, 1, 1, 2).setValues([[newCatName, newCatGuide]]);
-      var newCatIcon = typeof body.iconKey === 'string' ? String(body.iconKey || '').trim() : '';
-      if (newCatIcon) {
-        setCategoryIconInProps(newCatName, newCatIcon, '', true);
-      }
-      appendLogDataEntries(ssCatAdd, [{
-        action: 'Tambah Kategori',
-        sheetTarget: catSheetAdd.getName(),
-        rowTarget: 'Baris ' + insertCatRow,
-        previousData: '(data baru)',
-        newData: 'Kategori: ' + newCatName + ' | Keterangan AI: ' + (newCatGuide || '(kosong)') + (newCatIcon ? ' | Icon: ' + newCatIcon : ''),
-        summary: 'Menambah kategori baru "' + newCatName + '"' + (newCatGuide ? ' beserta keterangan acuan AI' : '')
-      }]);
-      return jsonOutput({ ok: true, rowIndex: insertCatRow });
-    }
-
-    if (body.action === 'updateCategoryIcon') {
-      var iconCatName = String(body.name || '').trim();
-      if (!iconCatName || iconCatName.length > 80) {
-        return jsonOutput({ ok: false, error: 'Nama kategori tidak valid.' });
-      }
-      var nextIconVal = String(body.iconKey || '').trim().slice(0, 60);
-      var iconRes = setCategoryIconInProps(iconCatName, nextIconVal, '', true);
-      if (iconRes.prevIcon !== iconRes.nextIcon) {
-        appendLogDataEntries(getTargetSpreadsheet_(), [{
-          action: 'Edit Kategori',
-          sheetTarget: 'KATEGORI (Icon)',
-          rowTarget: iconCatName,
-          previousData: 'Icon: ' + (iconRes.prevIcon || 'Otomatis'),
-          newData: 'Icon: ' + (iconRes.nextIcon || 'Otomatis'),
-          summary: 'Mengubah icon kategori "' + iconCatName + '": ' + (iconRes.prevIcon || 'Otomatis') + ' -> ' + (iconRes.nextIcon || 'Otomatis')
-        }]);
-      }
-      return jsonOutput({ ok: true });
-    }
-
-    if (body.action === 'updateCategory') {
-      var ssCatUpd = getTargetSpreadsheet_();
-      var catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
-      if (!catSheetUpd) {
-        ensureRequiredSheetsAndColumns_(ssCatUpd);
-        catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
-      }
-      if (!catSheetUpd) {
-        return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
-      }
-      var oldCatName = String(body.oldName || '').trim();
-      var updCatName = String(body.name || '').trim();
-      var updCatGuide = String(body.guide || '').trim();
-      if (!updCatName || updCatName.length > 80) {
-        return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
-      }
-      if (updCatGuide.length > 500) {
-        return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
-      }
-      var lastCatUpd = catSheetUpd.getLastRow();
-      if (lastCatUpd < 1) {
-        return jsonOutput({ ok: false, error: 'Data kategori belum tersedia di sheet KATEGORI.' });
-      }
-      var catCols = catSheetUpd.getRange(1, 1, lastCatUpd, 2).getDisplayValues();
-      var reqCatRow = Number(body.rowIndex);
-      var targetCatRow = 0;
-      if (isFinite(reqCatRow) && reqCatRow >= 1 && reqCatRow <= lastCatUpd) {
-        var rowAtReq = String(catCols[reqCatRow - 1][0] || '').trim();
-        if (!oldCatName || rowAtReq.toLowerCase() === oldCatName.toLowerCase()) {
-          targetCatRow = reqCatRow;
-        }
-      }
-      if (targetCatRow === 0 && oldCatName) {
-        for (var fIdx = 0; fIdx < catCols.length; fIdx++) {
-          var cand = String(catCols[fIdx][0] || '').trim();
-          if (cand && cand.toLowerCase() === oldCatName.toLowerCase()) {
-            targetCatRow = fIdx + 1;
-            break;
+          if (!catSheetAdd) {
+            return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
           }
-        }
-      }
-      if (targetCatRow === 0) {
-        return jsonOutput({ ok: false, error: 'Kategori "' + oldCatName + '" tidak ditemukan di sheet KATEGORI.' });
-      }
-      for (var dIdx = 0; dIdx < catCols.length; dIdx++) {
-        if (dIdx + 1 === targetCatRow) continue;
-        var otherCat = String(catCols[dIdx][0] || '').trim();
-        var otherNorm = otherCat.toLowerCase();
-        if (dIdx === 0 && (otherNorm === 'kategori' || otherNorm === 'category')) continue;
-        if (otherCat && otherNorm === updCatName.toLowerCase()) {
-          return jsonOutput({ ok: false, error: 'Nama kategori "' + otherCat + '" sudah digunakan di baris lain.' });
-        }
-      }
-      var prevCatNameLog = String(catCols[targetCatRow - 1][0] || '').trim();
-      var prevCatGuideLog = String(catCols[targetCatRow - 1][1] || '').trim();
-      catSheetUpd.getRange(targetCatRow, 1, 1, 2).setValues([[updCatName, updCatGuide]]);
-
-      var syncedExpenseCount = 0;
-      if (body.syncExpenseRows === true && oldCatName && oldCatName !== updCatName) {
-        var expCatSheet = findSheet(ssCatUpd, 'input PENGELUARAN');
-        if (expCatSheet && expCatSheet.getLastRow() >= 2) {
-          var expRowsCount = expCatSheet.getLastRow() - 1;
-          var expCatRange = expCatSheet.getRange(2, 3, expRowsCount, 1);
-          var expCatValues = expCatRange.getValues();
-          var anyChanged = false;
-          for (var eIdx = 0; eIdx < expCatValues.length; eIdx++) {
-            var existingCatVal = String(expCatValues[eIdx][0] || '').trim();
-            if (existingCatVal.toLowerCase() === oldCatName.toLowerCase()) {
-              expCatValues[eIdx][0] = updCatName;
-              anyChanged = true;
-              syncedExpenseCount += 1;
+          var newCatName = String(body.name || '').trim();
+          var newCatGuide = String(body.guide || '').trim();
+          if (!newCatName || newCatName.length > 80) {
+            return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
+          }
+          if (newCatGuide.length > 500) {
+            return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
+          }
+          var lastCatAdd = catSheetAdd.getLastRow();
+          var existingColA = lastCatAdd > 0 ? catSheetAdd.getRange(1, 1, lastCatAdd, 1).getDisplayValues() : [];
+          var lastNonEmptyCatRow = 0;
+          for (var caIdx = 0; caIdx < existingColA.length; caIdx++) {
+            var cCell = String(existingColA[caIdx][0] || '').trim();
+            if (cCell !== '') {
+              lastNonEmptyCatRow = caIdx + 1;
+              var cNorm = cCell.toLowerCase();
+              if (!(caIdx === 0 && (cNorm === 'kategori' || cNorm === 'category')) && cNorm === newCatName.toLowerCase()) {
+                return jsonOutput({ ok: false, error: 'Kategori "' + cCell + '" sudah ada di sheet KATEGORI.' });
+              }
             }
           }
-          if (anyChanged) {
-            expCatRange.setValues(expCatValues);
+          if (lastNonEmptyCatRow === 0) {
+            catSheetAdd.getRange(1, 1, 1, 2).setValues([['kategori', 'keterangan kategori']]);
+            lastNonEmptyCatRow = 1;
+          }
+          var insertCatRow = lastNonEmptyCatRow + 1;
+          catSheetAdd.getRange(insertCatRow, 1, 1, 2).setValues([[newCatName, newCatGuide]]);
+          var newCatIcon = typeof body.iconKey === 'string' ? String(body.iconKey || '').trim() : '';
+          if (newCatIcon) {
+            setCategoryIconInProps(newCatName, newCatIcon, '', true);
+          }
+          appendLogDataEntries(ssCatAdd, [{
+            action: 'Tambah Kategori',
+            sheetTarget: catSheetAdd.getName(),
+            rowTarget: 'Baris ' + insertCatRow,
+            previousData: '(data baru)',
+            newData: 'Kategori: ' + newCatName + ' | Keterangan AI: ' + (newCatGuide || '(kosong)') + (newCatIcon ? ' | Icon: ' + newCatIcon : ''),
+            summary: 'Menambah kategori baru "' + newCatName + '"' + (newCatGuide ? ' beserta keterangan acuan AI' : '')
+          }]);
+          return jsonOutput({ ok: true, rowIndex: insertCatRow });
+        }
+
+        if (body.action === 'updateCategoryIcon') {
+          var iconCatName = String(body.name || '').trim();
+          if (!iconCatName || iconCatName.length > 80) {
+            return jsonOutput({ ok: false, error: 'Nama kategori tidak valid.' });
+          }
+          var nextIconVal = String(body.iconKey || '').trim().slice(0, 60);
+          var iconRes = setCategoryIconInProps(iconCatName, nextIconVal, '', true);
+          if (iconRes.prevIcon !== iconRes.nextIcon) {
+            appendLogDataEntries(getTargetSpreadsheet_(), [{
+              action: 'Edit Kategori',
+              sheetTarget: 'KATEGORI (Icon)',
+              rowTarget: iconCatName,
+              previousData: 'Icon: ' + (iconRes.prevIcon || 'Otomatis'),
+              newData: 'Icon: ' + (iconRes.nextIcon || 'Otomatis'),
+              summary: 'Mengubah icon kategori "' + iconCatName + '": ' + (iconRes.prevIcon || 'Otomatis') + ' -> ' + (iconRes.nextIcon || 'Otomatis')
+            }]);
+          }
+          return jsonOutput({ ok: true });
+        }
+
+        if (body.action === 'appendCategoryKeywords') {
+          var ssCatKw = getTargetSpreadsheet_();
+          var kwCoreRes = appendCategoryKeywordsCore_(
+            ssCatKw,
+            body.sheetTitle || 'KATEGORI',
+            body.categoryName,
+            body.keywords,
+            'Berhasil · Web App'
+          );
+          if (!kwCoreRes.ok) {
+            return jsonOutput({ ok: false, error: kwCoreRes.error || 'Gagal memperbarui keterangan kategori.' });
+          }
+          return jsonOutput({
+            ok: true,
+            rowIndex: kwCoreRes.rowIndex,
+            updatedGuide: kwCoreRes.updatedGuide,
+            addedKeywords: kwCoreRes.addedKeywords
+          });
+        }
+
+        var ssCatUpd = getTargetSpreadsheet_();
+        var catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
+        if (!catSheetUpd) {
+          ensureRequiredSheetsAndColumns_(ssCatUpd);
+          catSheetUpd = findSheet(ssCatUpd, body.sheetTitle || 'KATEGORI');
+        }
+        if (!catSheetUpd) {
+          return jsonOutput({ ok: false, error: 'Sheet KATEGORI tidak ditemukan.' });
+        }
+        var oldCatName = String(body.oldName || '').trim();
+        var updCatName = String(body.name || '').trim();
+        var updCatGuide = String(body.guide || '').trim();
+        if (!updCatName || updCatName.length > 80) {
+          return jsonOutput({ ok: false, error: 'Nama kategori wajib diisi (maksimal 80 karakter).' });
+        }
+        if (updCatGuide.length > 500) {
+          return jsonOutput({ ok: false, error: 'Keterangan kategori maksimal 500 karakter.' });
+        }
+        var lastCatUpd = catSheetUpd.getLastRow();
+        if (lastCatUpd < 1) {
+          return jsonOutput({ ok: false, error: 'Data kategori belum tersedia di sheet KATEGORI.' });
+        }
+        var catCols = catSheetUpd.getRange(1, 1, lastCatUpd, 2).getDisplayValues();
+        var reqCatRow = Number(body.rowIndex);
+        var targetCatRow = 0;
+        if (isFinite(reqCatRow) && reqCatRow >= 1 && reqCatRow <= lastCatUpd) {
+          var rowAtReq = String(catCols[reqCatRow - 1][0] || '').trim();
+          if (!oldCatName || rowAtReq.toLowerCase() === oldCatName.toLowerCase()) {
+            targetCatRow = reqCatRow;
           }
         }
+        if (targetCatRow === 0 && oldCatName) {
+          for (var fIdx = 0; fIdx < catCols.length; fIdx++) {
+            var cand = String(catCols[fIdx][0] || '').trim();
+            if (cand && cand.toLowerCase() === oldCatName.toLowerCase()) {
+              targetCatRow = fIdx + 1;
+              break;
+            }
+          }
+        }
+        if (targetCatRow === 0) {
+          return jsonOutput({ ok: false, error: 'Kategori "' + oldCatName + '" tidak ditemukan di sheet KATEGORI.' });
+        }
+        for (var dIdx = 0; dIdx < catCols.length; dIdx++) {
+          if (dIdx + 1 === targetCatRow) continue;
+          var otherCat = String(catCols[dIdx][0] || '').trim();
+          var otherNorm = otherCat.toLowerCase();
+          if (dIdx === 0 && (otherNorm === 'kategori' || otherNorm === 'category')) continue;
+          if (otherCat && otherNorm === updCatName.toLowerCase()) {
+            return jsonOutput({ ok: false, error: 'Nama kategori "' + otherCat + '" sudah digunakan di baris lain.' });
+          }
+        }
+        var prevCatNameLog = String(catCols[targetCatRow - 1][0] || '').trim();
+        var prevCatGuideLog = String(catCols[targetCatRow - 1][1] || '').trim();
+        catSheetUpd.getRange(targetCatRow, 1, 1, 2).setValues([[updCatName, updCatGuide]]);
+
+        var syncedExpenseCount = 0;
+        if (body.syncExpenseRows === true && oldCatName && oldCatName !== updCatName) {
+          var expCatSheet = findSheet(ssCatUpd, 'input PENGELUARAN');
+          if (expCatSheet && expCatSheet.getLastRow() >= 2) {
+            var expRowsCount = expCatSheet.getLastRow() - 1;
+            var expCatRange = expCatSheet.getRange(2, 3, expRowsCount, 1);
+            var expCatValues = expCatRange.getValues();
+            var anyChanged = false;
+            for (var eIdx = 0; eIdx < expCatValues.length; eIdx++) {
+              var existingCatVal = String(expCatValues[eIdx][0] || '').trim();
+              if (existingCatVal.toLowerCase() === oldCatName.toLowerCase()) {
+                expCatValues[eIdx][0] = updCatName;
+                anyChanged = true;
+                syncedExpenseCount += 1;
+              }
+            }
+            if (anyChanged) {
+              expCatRange.setValues(expCatValues);
+            }
+          }
+        }
+        var hasExplicitIcon = typeof body.iconKey === 'string';
+        var iconSyncRes = setCategoryIconInProps(
+          updCatName,
+          hasExplicitIcon ? body.iconKey : '',
+          prevCatNameLog || oldCatName,
+          hasExplicitIcon
+        );
+        var catDiffs = [];
+        if (prevCatNameLog !== updCatName) {
+          catDiffs.push('Nama: "' + prevCatNameLog + '" -> "' + updCatName + '"');
+        }
+        if (prevCatGuideLog !== updCatGuide) {
+          catDiffs.push('Keterangan AI: "' + (prevCatGuideLog || '(kosong)') + '" -> "' + (updCatGuide || '(kosong)') + '"');
+        }
+        if (hasExplicitIcon && iconSyncRes.prevIcon !== iconSyncRes.nextIcon) {
+          catDiffs.push('Icon: ' + (iconSyncRes.prevIcon || 'Otomatis') + ' -> ' + (iconSyncRes.nextIcon || 'Otomatis'));
+        }
+        if (syncedExpenseCount > 0) {
+          catDiffs.push('Menyesuaikan ' + syncedExpenseCount + ' baris pada input PENGELUARAN');
+        }
+        appendLogDataEntries(ssCatUpd, [{
+          action: 'Edit Kategori',
+          sheetTarget: catSheetUpd.getName() + (syncedExpenseCount > 0 ? ' + input PENGELUARAN' : ''),
+          rowTarget: 'Baris ' + targetCatRow + (syncedExpenseCount > 0 ? ' (+' + syncedExpenseCount + ' transaksi)' : ''),
+          previousData: 'Kategori: ' + prevCatNameLog + ' | Keterangan AI: ' + (prevCatGuideLog || '(kosong)') + (iconSyncRes.prevIcon ? ' | Icon: ' + iconSyncRes.prevIcon : ''),
+          newData: 'Kategori: ' + updCatName + ' | Keterangan AI: ' + (updCatGuide || '(kosong)') + (iconSyncRes.nextIcon ? ' | Icon: ' + iconSyncRes.nextIcon : ''),
+          summary: catDiffs.length > 0 ? catDiffs.join('; ') : 'Menyimpan ulang kategori "' + updCatName + '" tanpa perubahan isi'
+        }]);
+        return jsonOutput({
+          ok: true,
+          rowIndex: targetCatRow,
+          updatedTransactionsCount: syncedExpenseCount
+        });
+      } finally {
+        catLock.releaseLock();
       }
-      var hasExplicitIcon = typeof body.iconKey === 'string';
-      var iconSyncRes = setCategoryIconInProps(
-        updCatName,
-        hasExplicitIcon ? body.iconKey : '',
-        prevCatNameLog || oldCatName,
-        hasExplicitIcon
-      );
-      var catDiffs = [];
-      if (prevCatNameLog !== updCatName) {
-        catDiffs.push('Nama: "' + prevCatNameLog + '" -> "' + updCatName + '"');
-      }
-      if (prevCatGuideLog !== updCatGuide) {
-        catDiffs.push('Keterangan AI: "' + (prevCatGuideLog || '(kosong)') + '" -> "' + (updCatGuide || '(kosong)') + '"');
-      }
-      if (hasExplicitIcon && iconSyncRes.prevIcon !== iconSyncRes.nextIcon) {
-        catDiffs.push('Icon: ' + (iconSyncRes.prevIcon || 'Otomatis') + ' -> ' + (iconSyncRes.nextIcon || 'Otomatis'));
-      }
-      if (syncedExpenseCount > 0) {
-        catDiffs.push('Menyesuaikan ' + syncedExpenseCount + ' baris pada input PENGELUARAN');
-      }
-      appendLogDataEntries(ssCatUpd, [{
-        action: 'Edit Kategori',
-        sheetTarget: catSheetUpd.getName() + (syncedExpenseCount > 0 ? ' + input PENGELUARAN' : ''),
-        rowTarget: 'Baris ' + targetCatRow + (syncedExpenseCount > 0 ? ' (+' + syncedExpenseCount + ' transaksi)' : ''),
-        previousData: 'Kategori: ' + prevCatNameLog + ' | Keterangan AI: ' + (prevCatGuideLog || '(kosong)') + (iconSyncRes.prevIcon ? ' | Icon: ' + iconSyncRes.prevIcon : ''),
-        newData: 'Kategori: ' + updCatName + ' | Keterangan AI: ' + (updCatGuide || '(kosong)') + (iconSyncRes.nextIcon ? ' | Icon: ' + iconSyncRes.nextIcon : ''),
-        summary: catDiffs.length > 0 ? catDiffs.join('; ') : 'Menyimpan ulang kategori "' + updCatName + '" tanpa perubahan isi'
-      }]);
-      return jsonOutput({
-        ok: true,
-        rowIndex: targetCatRow,
-        updatedTransactionsCount: syncedExpenseCount
-      });
     }
 
     if (body.action === 'parseTransactions') {
@@ -4533,107 +4891,306 @@ function doPost(e) {
       return handleRestoreFromLog_(getTargetSpreadsheet_(), body);
     }
 
-    var ss = getTargetSpreadsheet_();
-    var sheet = findSheet(ss, body.sheetTitle);
-    if (!sheet) {
-      ensureRequiredSheetsAndColumns_(ss);
-      sheet = findSheet(ss, body.sheetTitle);
-    }
-    if (!sheet) {
-      return jsonOutput({ ok: false, error: 'Sheet tidak ditemukan: ' + body.sheetTitle });
-    }
-    var sheetLower = sheet.getName().toLowerCase();
-    var isExpense = sheetLower.indexOf('pengeluaran') !== -1;
-    var isIncome = sheetLower.indexOf('pemasukan') !== -1;
-    if (!isExpense && !isIncome) {
-      return jsonOutput({ ok: false, error: 'Sheet tujuan tidak diizinkan: ' + body.sheetTitle });
+    var txLock = LockService.getScriptLock();
+    try {
+      txLock.waitLock(8000);
+    } catch (eTxLock) {
+      return jsonOutput({
+        ok: false,
+        busy: true,
+        error: 'Server sedang sibuk memproses perubahan lain (mungkin dari Bot Telegram atau perangkat lain). Silakan coba lagi.'
+      });
     }
 
-    if (body.action === 'append') {
-      if (!Array.isArray(body.rows) || body.rows.length === 0 || body.rows.length > 500) {
-        return jsonOutput({
-          ok: false,
-          error: 'Daftar baris transaksi tidak valid atau kosong (maksimal 500 baris per simpan).'
-        });
+    try {
+      var ss = getTargetSpreadsheet_();
+      var sheet = findSheet(ss, body.sheetTitle);
+      if (!sheet) {
+        ensureRequiredSheetsAndColumns_(ss);
+        sheet = findSheet(ss, body.sheetTitle);
       }
-      appendTransactionsToSheet_(ss, sheet.getName(), body.rows, isExpense, formatWebAppendSource_(body.sourceApi));
-    } else if (body.action === 'update') {
-      var updateRowIdx = Number(body.rowIndex);
-      if (!isFinite(updateRowIdx) || Math.floor(updateRowIdx) !== updateRowIdx || updateRowIdx < 2 || updateRowIdx > sheet.getMaxRows()) {
-        return jsonOutput({
-          ok: false,
-          error: 'Nomor baris (rowIndex) tidak valid untuk diperbarui (minimal baris 2).'
-        });
+      if (!sheet) {
+        return jsonOutput({ ok: false, error: 'Sheet tidak ditemukan: ' + body.sheetTitle });
       }
-      if (!Array.isArray(body.row)) {
-        return jsonOutput({ ok: false, error: 'Data baris untuk pembaruan tidak valid.' });
-      }
-      var prevRowDisp = sheet.getRange(updateRowIdx, 1, 1, isExpense ? 4 : 3).getDisplayValues()[0] || [];
-      var oldDateDisp = String(prevRowDisp[0] || '').trim();
-      var oldDateNorm = normalizeLogDate(oldDateDisp);
-      var oldDesc = String(prevRowDisp[1] || '').trim();
-      var oldCat = isExpense ? String(prevRowDisp[2] || '').trim() : '';
-      var oldAmt = parseLogAmount(prevRowDisp[isExpense ? 3 : 2]);
-
-      var rowVal = parseRowValues(body.row, isExpense);
-      sheet.getRange(updateRowIdx, 1, 1, rowVal.length).setValues([rowVal]);
-
-      var newDateNorm = normalizeLogDate(body.row[0]) || String(body.row[0] || '').trim();
-      var newDesc = String(body.row[1] || '').trim();
-      var newCat = isExpense ? String(body.row[2] || '').trim() : '';
-      var newAmt = Math.round(Number(body.row[isExpense ? 3 : 2]) || 0);
-
-      var txDiffs = [];
-      if ((oldDateNorm || oldDateDisp) !== newDateNorm) {
-        txDiffs.push('Tanggal: ' + (oldDateNorm || oldDateDisp || '(kosong)') + ' -> ' + (newDateNorm || '(kosong)'));
-      }
-      if (oldDesc !== newDesc) {
-        txDiffs.push('Keterangan: "' + (oldDesc || '(kosong)') + '" -> "' + (newDesc || '(kosong)') + '"');
-      }
-      if (isExpense && oldCat !== newCat) {
-        txDiffs.push('Kategori: "' + (oldCat || '(kosong)') + '" -> "' + (newCat || '(kosong)') + '"');
-      }
-      if (oldAmt !== newAmt) {
-        txDiffs.push('Nominal: ' + formatLogCurrency(oldAmt) + ' -> ' + formatLogCurrency(newAmt));
+      var sheetLower = sheet.getName().toLowerCase();
+      var isExpense = sheetLower.indexOf('pengeluaran') !== -1;
+      var isIncome = sheetLower.indexOf('pemasukan') !== -1;
+      if (!isExpense && !isIncome) {
+        return jsonOutput({ ok: false, error: 'Sheet tujuan tidak diizinkan: ' + body.sheetTitle });
       }
 
-      appendLogDataEntries(ss, [{
-        action: 'Edit Transaksi',
-        sheetTarget: sheet.getName(),
-        rowTarget: 'Baris ' + updateRowIdx,
-        previousData: formatTxLogSnapshot(isExpense, oldDateNorm || oldDateDisp, oldDesc, oldCat, oldAmt),
-        newData: formatTxLogSnapshot(isExpense, newDateNorm, newDesc, newCat, newAmt),
-        summary: txDiffs.length > 0 ? txDiffs.join('; ') : 'Menyimpan ulang baris ' + updateRowIdx + ' tanpa perubahan nilai'
-      }]);
-    } else if (body.action === 'delete') {
-      var deleteRowIdx = Number(body.rowIndex);
-      if (!isFinite(deleteRowIdx) || Math.floor(deleteRowIdx) !== deleteRowIdx || deleteRowIdx < 2 || deleteRowIdx > sheet.getLastRow()) {
-        return jsonOutput({
-          ok: false,
-          error: 'Nomor baris (rowIndex) tidak valid untuk dihapus (minimal baris 2).'
-        });
+      var readRowSnapshot = function(rowIdx) {
+        var disp = sheet.getRange(rowIdx, 1, 1, isExpense ? 4 : 3).getDisplayValues()[0] || [];
+        var rawDateDisp = String(disp[0] || '').trim();
+        return {
+          dateNorm: normalizeLogDate(rawDateDisp),
+          rawDate: rawDateDisp,
+          desc: String(disp[1] || '').trim(),
+          cat: isExpense ? String(disp[2] || '').trim() : '',
+          amt: parseLogAmount(disp[isExpense ? 3 : 2])
+        };
+      };
+
+      var snapshotMatches = function(actual, expected) {
+        if (!expected || typeof expected !== 'object') return true;
+        var expDateNorm = normalizeLogDate(expected.date) || String(expected.date || '').trim();
+        var expRawDate = String(expected.rawDate || '').trim();
+        if (expDateNorm || expRawDate) {
+          var dateOk =
+            (expDateNorm && (actual.dateNorm === expDateNorm || actual.rawDate === expDateNorm)) ||
+            (expRawDate && actual.rawDate === expRawDate);
+          if (!dateOk) return false;
+        }
+        if (expected.description !== undefined) {
+          if (actual.desc !== String(expected.description || '').trim()) return false;
+        }
+        if (isExpense && expected.category !== undefined) {
+          if (actual.cat.toLowerCase() !== String(expected.category || '').trim().toLowerCase()) return false;
+        }
+        if (expected.amount !== undefined) {
+          var expAmt = Math.round(Number(expected.amount) || 0);
+          if (expAmt > 0 && actual.amt !== expAmt) return false;
+        }
+        return true;
+      };
+
+      if (body.action === 'append') {
+        if (!Array.isArray(body.rows) || body.rows.length === 0 || body.rows.length > 500) {
+          return jsonOutput({
+            ok: false,
+            error: 'Daftar baris transaksi tidak valid atau kosong (maksimal 500 baris per simpan).'
+          });
+        }
+        appendTransactionsToSheet_(ss, sheet.getName(), body.rows, isExpense, formatWebAppendSource_(body.sourceApi));
+      } else if (body.action === 'update') {
+        var updateRowIdx = Number(body.rowIndex);
+        var lastRowUpd = sheet.getLastRow();
+        if (!isFinite(updateRowIdx) || Math.floor(updateRowIdx) !== updateRowIdx || updateRowIdx < 2) {
+          return jsonOutput({
+            ok: false,
+            error: 'Nomor baris (rowIndex) tidak valid untuk diperbarui (minimal baris 2).'
+          });
+        }
+        if (updateRowIdx > lastRowUpd) {
+          return jsonOutput({
+            ok: false,
+            conflict: true,
+            error: 'Baris #' + updateRowIdx + ' sudah terhapus atau bergeser di Google Sheets (kemungkinan dari Bot Telegram atau perangkat lain). Data akan disegarkan otomatis.'
+          });
+        }
+        if (!Array.isArray(body.row)) {
+          return jsonOutput({ ok: false, error: 'Data baris untuk pembaruan tidak valid.' });
+        }
+        var actualUpd = readRowSnapshot(updateRowIdx);
+        if (!snapshotMatches(actualUpd, body.expected)) {
+          return jsonOutput({
+            ok: false,
+            conflict: true,
+            error: 'Data pada Baris #' + updateRowIdx + ' sudah diubah atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Tampilan disegarkan otomatis demi keamanan data.'
+          });
+        }
+
+        var rowVal = parseRowValues(body.row, isExpense);
+        sheet.getRange(updateRowIdx, 1, 1, rowVal.length).setValues([rowVal]);
+
+        var newDateNorm = normalizeLogDate(body.row[0]) || String(body.row[0] || '').trim();
+        var newDesc = String(body.row[1] || '').trim();
+        var newCat = isExpense ? String(body.row[2] || '').trim() : '';
+        var newAmt = Math.round(Number(body.row[isExpense ? 3 : 2]) || 0);
+
+        var txDiffs = [];
+        if ((actualUpd.dateNorm || actualUpd.rawDate) !== newDateNorm) {
+          txDiffs.push('Tanggal: ' + (actualUpd.dateNorm || actualUpd.rawDate || '(kosong)') + ' -> ' + (newDateNorm || '(kosong)'));
+        }
+        if (actualUpd.desc !== newDesc) {
+          txDiffs.push('Keterangan: "' + (actualUpd.desc || '(kosong)') + '" -> "' + (newDesc || '(kosong)') + '"');
+        }
+        if (isExpense && actualUpd.cat !== newCat) {
+          txDiffs.push('Kategori: "' + (actualUpd.cat || '(kosong)') + '" -> "' + (newCat || '(kosong)') + '"');
+        }
+        if (actualUpd.amt !== newAmt) {
+          txDiffs.push('Nominal: ' + formatLogCurrency(actualUpd.amt) + ' -> ' + formatLogCurrency(newAmt));
+        }
+
+        appendLogDataEntries(ss, [{
+          action: 'Edit Transaksi',
+          sheetTarget: sheet.getName(),
+          rowTarget: 'Baris ' + updateRowIdx,
+          previousData: formatTxLogSnapshot(isExpense, actualUpd.dateNorm || actualUpd.rawDate, actualUpd.desc, actualUpd.cat, actualUpd.amt),
+          newData: formatTxLogSnapshot(isExpense, newDateNorm, newDesc, newCat, newAmt),
+          summary: txDiffs.length > 0 ? txDiffs.join('; ') : 'Menyimpan ulang baris ' + updateRowIdx + ' tanpa perubahan nilai'
+        }]);
+      } else if (body.action === 'delete') {
+        var deleteRowIdx = Number(body.rowIndex);
+        if (!isFinite(deleteRowIdx) || Math.floor(deleteRowIdx) !== deleteRowIdx || deleteRowIdx < 2) {
+          return jsonOutput({
+            ok: false,
+            error: 'Nomor baris (rowIndex) tidak valid untuk dihapus (minimal baris 2).'
+          });
+        }
+        if (deleteRowIdx > sheet.getLastRow()) {
+          return jsonOutput({
+            ok: false,
+            conflict: true,
+            error: 'Baris #' + deleteRowIdx + ' sudah terhapus atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Tampilan disegarkan otomatis.'
+          });
+        }
+        var actualDel = readRowSnapshot(deleteRowIdx);
+        if (!snapshotMatches(actualDel, body.expected)) {
+          return jsonOutput({
+            ok: false,
+            conflict: true,
+            error: 'Data pada Baris #' + deleteRowIdx + ' baru saja diubah atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Penghapusan dibatalkan demi keamanan data.'
+          });
+        }
+
+        sheet.deleteRow(deleteRowIdx);
+
+        appendLogDataEntries(ss, [{
+          action: 'Hapus Transaksi',
+          sheetTarget: sheet.getName(),
+          rowTarget: 'Baris ' + deleteRowIdx,
+          previousData: formatTxLogSnapshot(isExpense, actualDel.dateNorm || actualDel.rawDate, actualDel.desc, actualDel.cat, actualDel.amt),
+          newData: '(dihapus)',
+          summary: 'Menghapus transaksi ' + (isExpense ? 'pengeluaran' : 'pemasukan') + ' (' + (actualDel.desc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(actualDel.amt) + ')'
+        }]);
+      } else if (body.action === 'batchUpdate') {
+        var batchUpdItems = Array.isArray(body.items) ? body.items : [];
+        if (batchUpdItems.length === 0 || batchUpdItems.length > 200) {
+          return jsonOutput({ ok: false, error: 'Daftar baris pembaruan masal tidak valid atau melebihi 200 baris.' });
+        }
+        var lastRowBatchUpd = sheet.getLastRow();
+        var seenBatchUpdRows = {};
+        var preparedUpd = [];
+        for (var bu = 0; bu < batchUpdItems.length; bu++) {
+          var bItem = batchUpdItems[bu] || {};
+          var bRowIdx = Number(bItem.rowIndex);
+          if (!isFinite(bRowIdx) || Math.floor(bRowIdx) !== bRowIdx || bRowIdx < 2) {
+            return jsonOutput({ ok: false, error: 'Nomor baris tidak valid dalam pembaruan masal.' });
+          }
+          if (seenBatchUpdRows[bRowIdx]) {
+            return jsonOutput({ ok: false, error: 'Terdapat duplikasi nomor baris dalam permintaan pembaruan masal.' });
+          }
+          seenBatchUpdRows[bRowIdx] = true;
+          if (!Array.isArray(bItem.row)) {
+            return jsonOutput({ ok: false, error: 'Format baris pembaruan masal tidak valid.' });
+          }
+          if (bRowIdx > lastRowBatchUpd) {
+            return jsonOutput({
+              ok: false,
+              conflict: true,
+              error: 'Sebagian data yang dipilih sudah terhapus atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Pembaruan masal dibatalkan.'
+            });
+          }
+          var actualBatchUpd = readRowSnapshot(bRowIdx);
+          if (!snapshotMatches(actualBatchUpd, bItem.expected)) {
+            return jsonOutput({
+              ok: false,
+              conflict: true,
+              error: 'Baris #' + bRowIdx + ' baru saja diubah atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Seluruh pembaruan masal dibatalkan demi keamanan data.'
+            });
+          }
+          preparedUpd.push({
+            rowIndex: bRowIdx,
+            actual: actualBatchUpd,
+            row: bItem.row,
+            rowVal: parseRowValues(bItem.row, isExpense)
+          });
+        }
+
+        var batchUpdLogs = [];
+        for (var pu = 0; pu < preparedUpd.length; pu++) {
+          var pItem = preparedUpd[pu];
+          sheet.getRange(pItem.rowIndex, 1, 1, pItem.rowVal.length).setValues([pItem.rowVal]);
+          var bNewDate = normalizeLogDate(pItem.row[0]) || String(pItem.row[0] || '').trim();
+          var bNewDesc = String(pItem.row[1] || '').trim();
+          var bNewCat = isExpense ? String(pItem.row[2] || '').trim() : '';
+          var bNewAmt = Math.round(Number(pItem.row[isExpense ? 3 : 2]) || 0);
+          var bDiffs = [];
+          if ((pItem.actual.dateNorm || pItem.actual.rawDate) !== bNewDate) {
+            bDiffs.push('Tanggal: ' + (pItem.actual.dateNorm || pItem.actual.rawDate || '(kosong)') + ' -> ' + (bNewDate || '(kosong)'));
+          }
+          if (pItem.actual.desc !== bNewDesc) {
+            bDiffs.push('Keterangan: "' + (pItem.actual.desc || '(kosong)') + '" -> "' + (bNewDesc || '(kosong)') + '"');
+          }
+          if (isExpense && pItem.actual.cat !== bNewCat) {
+            bDiffs.push('Kategori: "' + (pItem.actual.cat || '(kosong)') + '" -> "' + (bNewCat || '(kosong)') + '"');
+          }
+          if (pItem.actual.amt !== bNewAmt) {
+            bDiffs.push('Nominal: ' + formatLogCurrency(pItem.actual.amt) + ' -> ' + formatLogCurrency(bNewAmt));
+          }
+          batchUpdLogs.push({
+            action: 'Edit Transaksi',
+            sheetTarget: sheet.getName(),
+            rowTarget: 'Baris ' + pItem.rowIndex,
+            previousData: formatTxLogSnapshot(isExpense, pItem.actual.dateNorm || pItem.actual.rawDate, pItem.actual.desc, pItem.actual.cat, pItem.actual.amt),
+            newData: formatTxLogSnapshot(isExpense, bNewDate, bNewDesc, bNewCat, bNewAmt),
+            summary: bDiffs.length > 0 ? bDiffs.join('; ') : 'Menyimpan ulang baris ' + pItem.rowIndex
+          });
+        }
+        appendLogDataEntries(ss, batchUpdLogs);
+      } else if (body.action === 'batchDelete') {
+        var batchDelItems = Array.isArray(body.items) ? body.items : [];
+        if (batchDelItems.length === 0 || batchDelItems.length > 200) {
+          return jsonOutput({ ok: false, error: 'Daftar baris hapus masal tidak valid atau melebihi 200 baris.' });
+        }
+        var lastRowBatchDel = sheet.getLastRow();
+        var seenBatchDelRows = {};
+        var preparedDel = [];
+        for (var bd = 0; bd < batchDelItems.length; bd++) {
+          var dItem = batchDelItems[bd] || {};
+          var dRowIdx = Number(dItem.rowIndex);
+          if (!isFinite(dRowIdx) || Math.floor(dRowIdx) !== dRowIdx || dRowIdx < 2) {
+            return jsonOutput({ ok: false, error: 'Nomor baris tidak valid dalam hapus masal.' });
+          }
+          if (seenBatchDelRows[dRowIdx]) {
+            return jsonOutput({ ok: false, error: 'Terdapat duplikasi nomor baris dalam permintaan hapus masal.' });
+          }
+          seenBatchDelRows[dRowIdx] = true;
+          if (dRowIdx > lastRowBatchDel) {
+            return jsonOutput({
+              ok: false,
+              conflict: true,
+              error: 'Sebagian data yang dipilih sudah terhapus atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Hapus masal dibatalkan.'
+            });
+          }
+          var actualBatchDel = readRowSnapshot(dRowIdx);
+          if (!snapshotMatches(actualBatchDel, dItem.expected)) {
+            return jsonOutput({
+              ok: false,
+              conflict: true,
+              error: 'Baris #' + dRowIdx + ' baru saja diubah atau bergeser di Google Sheets (kemungkinan dari Bot Telegram). Seluruh penghapusan masal dibatalkan demi keamanan data.'
+            });
+          }
+          preparedDel.push({
+            rowIndex: dRowIdx,
+            actual: actualBatchDel
+          });
+        }
+
+        preparedDel.sort(function(a, b) { return b.rowIndex - a.rowIndex; });
+        var batchDelLogs = [];
+        for (var pd = 0; pd < preparedDel.length; pd++) {
+          var delTarget = preparedDel[pd];
+          sheet.deleteRow(delTarget.rowIndex);
+          batchDelLogs.push({
+            action: 'Hapus Transaksi',
+            sheetTarget: sheet.getName(),
+            rowTarget: 'Baris ' + delTarget.rowIndex,
+            previousData: formatTxLogSnapshot(isExpense, delTarget.actual.dateNorm || delTarget.actual.rawDate, delTarget.actual.desc, delTarget.actual.cat, delTarget.actual.amt),
+            newData: '(dihapus)',
+            summary: 'Menghapus transaksi ' + (isExpense ? 'pengeluaran' : 'pemasukan') + ' (' + (delTarget.actual.desc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(delTarget.actual.amt) + ')'
+          });
+        }
+        appendLogDataEntries(ss, batchDelLogs);
+      } else {
+        return jsonOutput({ ok: false, error: 'Aksi tidak dikenal: ' + body.action });
       }
-      var delRowDisp = sheet.getRange(deleteRowIdx, 1, 1, isExpense ? 4 : 3).getDisplayValues()[0] || [];
-      var delDateDisp = normalizeLogDate(delRowDisp[0]) || String(delRowDisp[0] || '').trim();
-      var delDesc = String(delRowDisp[1] || '').trim();
-      var delCat = isExpense ? String(delRowDisp[2] || '').trim() : '';
-      var delAmt = parseLogAmount(delRowDisp[isExpense ? 3 : 2]);
 
-      sheet.deleteRow(deleteRowIdx);
-
-      appendLogDataEntries(ss, [{
-        action: 'Hapus Transaksi',
-        sheetTarget: sheet.getName(),
-        rowTarget: 'Baris ' + deleteRowIdx,
-        previousData: formatTxLogSnapshot(isExpense, delDateDisp, delDesc, delCat, delAmt),
-        newData: '(dihapus)',
-        summary: 'Menghapus transaksi ' + (isExpense ? 'pengeluaran' : 'pemasukan') + ' (' + (delDesc || 'Tanpa keterangan') + ' · ' + formatLogCurrency(delAmt) + ')'
-      }]);
-    } else {
-      return jsonOutput({ ok: false, error: 'Aksi tidak dikenal: ' + body.action });
+      return jsonOutput({ ok: true });
+    } finally {
+      txLock.releaseLock();
     }
-
-    return jsonOutput({ ok: true });
   } catch (err) {
     return jsonOutput({
       ok: false,

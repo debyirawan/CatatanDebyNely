@@ -36,6 +36,11 @@ import {
 } from '../lib/aiParser';
 import { CategoryIconBadge } from './CategoryIcon';
 
+export interface CategoryLearnUpdate {
+  categoryName: string;
+  keywords: string[];
+}
+
 interface TransactionDrawerProps {
   isOpen: boolean;
   defaultType: TransactionType;
@@ -43,7 +48,10 @@ interface TransactionDrawerProps {
   appsScriptUrl?: string;
   isSaving: boolean;
   onClose: () => void;
-  onSaveBatch: (drafts: DraftTransaction[]) => Promise<void>;
+  onSaveBatch: (
+    drafts: DraftTransaction[],
+    categoryUpdates?: CategoryLearnUpdate[],
+  ) => Promise<void>;
 }
 
 const GUIDE_STOPWORDS = new Set([
@@ -138,6 +146,131 @@ function buildInteractiveAiReason(
   return 'Saya pilihkan kategori yang paling sesuai dengan catatan Anda.';
 }
 
+const CORRECTION_FILLER_WORDS = new Set([
+  'buat',
+  'untuk',
+  'ke',
+  'dari',
+  'di',
+  'pada',
+  'sama',
+  'dengan',
+  'dan',
+  'atau',
+  'yang',
+  'yg',
+  'beli',
+  'jajan',
+  'makan',
+  'minum',
+  'bayar',
+  'kasih',
+  'transfer',
+  'tf',
+  'kirim',
+  'isi',
+  'nya',
+  'hari',
+  'ini',
+  'kemarin',
+  'tadi',
+  'barusan',
+  'nominal',
+  'rp',
+  'idr',
+  'rb',
+  'ribu',
+  'jt',
+  'juta',
+]);
+
+function guideAlreadyContainsKeyword(guide: string, keyword: string): boolean {
+  const cleanGuide = guide.trim();
+  const cleanKw = keyword.trim().toLowerCase();
+  if (!cleanGuide || !cleanKw) return false;
+  const parts = cleanGuide
+    .split(/[,;/|\n•]+/)
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.includes(cleanKw)) return true;
+  const escaped = cleanKw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(
+    cleanGuide,
+  );
+}
+
+function suggestCategoryKeywordFromCorrection(
+  row: DraftTransaction,
+  rules: CategoryRule[],
+): string {
+  if (row.type !== 'pengeluaran') return '';
+  const origCat = (row.aiOriginalCategory || '').trim();
+  const nextCat = row.category.trim();
+  if (!origCat || !nextCat || origCat.toLowerCase() === nextCat.toLowerCase()) {
+    return '';
+  }
+
+  const rawText = (row.description || row.aiSourceText || '')
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta|rupiah|rp)?\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!rawText) return '';
+
+  const targetRule = rules.find(
+    (r) => r.name.trim().toLowerCase() === nextCat.toLowerCase(),
+  );
+  const targetGuide = targetRule?.guide || '';
+
+  // 1. Prioritaskan deteksi nama/sapaan penerima (mis. "bak ida", "bapak wawan", "bu siti")
+  const honorificMatch = rawText.match(
+    /(?:^|\s)((?:bapak|pak|ibu|bu|mbak|bak|mas|abang|bang|om|tante|kak|adek|adik|dek|ustadz|ustad|haji|hj)\s+[a-z][a-z'.-]{1,24}(?:\s+[a-z][a-z'.-]{1,24})?)/i,
+  );
+  if (honorificMatch && honorificMatch[1]) {
+    const candidatePerson = honorificMatch[1].trim();
+    if (!guideAlreadyContainsKeyword(targetGuide, candidatePerson)) {
+      return candidatePerson;
+    }
+    return '';
+  }
+
+  // 2. Saring kata dari kategori asal AI + kata pengisi agar kata umum tidak ikut terbawa
+  const origRule = rules.find(
+    (r) => r.name.trim().toLowerCase() === origCat.toLowerCase(),
+  );
+  const origTokens = new Set<string>(
+    `${origRule?.name || ''} ${origRule?.guide || ''}`
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 2),
+  );
+
+  const rawWords = rawText
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, ''))
+    .filter(Boolean);
+
+  const distinctiveWords = rawWords.filter((w) => {
+    const lw = w.toLowerCase();
+    return (
+      lw.length >= 2 &&
+      !CORRECTION_FILLER_WORDS.has(lw) &&
+      !origTokens.has(lw)
+    );
+  });
+
+  const candidatePhrase = (
+    distinctiveWords.length > 0 ? distinctiveWords : rawWords
+  )
+    .slice(0, 3)
+    .join(' ')
+    .trim();
+
+  if (!candidatePhrase || guideAlreadyContainsKeyword(targetGuide, candidatePhrase)) {
+    return '';
+  }
+  return candidatePhrase;
+}
+
 function createDraftRow(
   type: TransactionType,
   categories: CategoryCatalog,
@@ -177,6 +310,15 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   const [confirmAction, setConfirmAction] = useState<'save' | 'cancel' | null>(
     null,
   );
+  const [learnItems, setLearnItems] = useState<
+    Array<{
+      tempId: string;
+      categoryName: string;
+      originalCategory: string;
+      keyword: string;
+      enabled: boolean;
+    }>
+  >([]);
   const abortControllerRef = useRef<AbortController | null>(null);
   const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const panelRef = useRef<HTMLFormElement | null>(null);
@@ -204,6 +346,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       setLastSentAiText('');
       clearLastUsedAiApi();
       setConfirmAction(null);
+      setLearnItems([]);
     }
   }, [isOpen, defaultType, categories, appsScriptUrl, dragY]);
 
@@ -370,6 +513,29 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       }
     }
 
+    const nextLearn: Array<{
+      tempId: string;
+      categoryName: string;
+      originalCategory: string;
+      keyword: string;
+      enabled: boolean;
+    }> = [];
+    for (const row of drafts) {
+      const suggested = suggestCategoryKeywordFromCorrection(
+        row,
+        categories.rules,
+      );
+      if (suggested && row.aiOriginalCategory) {
+        nextLearn.push({
+          tempId: row.tempId,
+          categoryName: row.category.trim(),
+          originalCategory: row.aiOriginalCategory,
+          keyword: suggested,
+          enabled: true,
+        });
+      }
+    }
+    setLearnItems(nextLearn);
     setConfirmAction('save');
     return null;
   };
@@ -446,6 +612,9 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         description: item.description,
         aiNote: buildInteractiveAiReason(item, trimmed, categories.rules),
         aiModel: item.aiModel || fallbackModel || undefined,
+        aiOriginalCategory:
+          item.type === 'pengeluaran' ? item.category : undefined,
+        aiSourceText: trimmed,
       }));
 
       setDrafts((prev) => {
@@ -479,9 +648,28 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   };
 
   const handleConfirmSave = async () => {
+    const groupedMap = new Map<string, Set<string>>();
+    for (const item of learnItems) {
+      const kw = item.keyword.trim();
+      if (!item.enabled || !kw) continue;
+      const set = groupedMap.get(item.categoryName) || new Set<string>();
+      set.add(kw);
+      groupedMap.set(item.categoryName, set);
+    }
+    const categoryUpdates: CategoryLearnUpdate[] = Array.from(
+      groupedMap.entries(),
+    ).map(([categoryName, set]) => ({
+      categoryName,
+      keywords: Array.from(set),
+    }));
+
     setConfirmAction(null);
+    setLearnItems([]);
     try {
-      await onSaveBatch(drafts);
+      await onSaveBatch(
+        drafts,
+        categoryUpdates.length > 0 ? categoryUpdates : undefined,
+      );
     } catch (err: unknown) {
       setFormError(
         err instanceof Error
@@ -1071,6 +1259,74 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                           Teks AI yang belum diproses:
                         </div>
                         <div className="break-words">{aiInput.trim()}</div>
+                      </div>
+                    )}
+
+                    {confirmAction === 'save' && learnItems.length > 0 && (
+                      <div className="border border-blue-200 bg-blue-50/70 bk-accent-soft rounded-xl p-3.5 space-y-2.5">
+                        <div className="flex items-start gap-2">
+                          <Sparkles className="w-4 h-4 mt-0.5 shrink-0" />
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold">
+                              Perbarui Keterangan Kategori Otomatis (Kolom B)
+                            </p>
+                            <p className="text-[11px] opacity-85 leading-snug">
+                              Anda mengubah kategori hasil AI. Tambahkan kata
+                              kunci ini agar AI tidak salah lagi di input
+                              berikutnya:
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2">
+                          {learnItems.map((item) => (
+                            <div
+                              key={item.tempId}
+                              className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1.5 text-xs text-slate-800"
+                            >
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={item.enabled}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setLearnItems((prev) =>
+                                      prev.map((li) =>
+                                        li.tempId === item.tempId
+                                          ? { ...li, enabled: checked }
+                                          : li,
+                                      ),
+                                    );
+                                  }}
+                                  className="w-4 h-4 rounded border-slate-300 text-[#1E3A8A]"
+                                />
+                                <span className="font-medium text-slate-700 truncate">
+                                  Tambah ke{' '}
+                                  <strong className="text-slate-900">
+                                    {item.categoryName}
+                                  </strong>
+                                </span>
+                              </label>
+                              <input
+                                type="text"
+                                value={item.keyword}
+                                disabled={!item.enabled}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setLearnItems((prev) =>
+                                    prev.map((li) =>
+                                      li.tempId === item.tempId
+                                        ? { ...li, keyword: val }
+                                        : li,
+                                    ),
+                                  );
+                                }}
+                                placeholder="Kata kunci baru (mis. bak ida)"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 disabled:bg-slate-100 disabled:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                              />
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>

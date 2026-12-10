@@ -3,10 +3,13 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Calendar,
+  CheckSquare,
   FileSpreadsheet,
   LayoutDashboard,
   Link2,
   LogOut,
+  Pencil,
   Percent,
   Plus,
   RefreshCw,
@@ -14,6 +17,8 @@ import {
   Settings,
   SlidersHorizontal,
   Sparkles,
+  Tag,
+  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
@@ -28,6 +33,9 @@ import {
   TransactionType,
 } from './types/finance';
 import {
+  appendCategoryKeywordsInSheet,
+  batchDeleteViaAppsScript,
+  batchUpdateViaAppsScript,
   clearSheetCache,
   EXPENSE_SHEET_TITLE,
   fetchSpreadsheetRevision,
@@ -39,6 +47,7 @@ import {
   saveCategoryInSheet,
   writeViaAppsScript,
 } from './lib/sheetsEngine';
+import { AppsScriptConflictError } from './lib/appsScriptClient';
 import { computeOverallSummary } from './lib/sheetParser';
 import {
   applyPendingOpsToSummary,
@@ -79,12 +88,20 @@ import {
 import { DashboardCharts } from './components/DashboardCharts';
 import { TransactionTable } from './components/TransactionTable';
 import { SettingsView } from './components/SettingsView';
-import { TransactionDrawer } from './components/TransactionDrawer';
+import {
+  CategoryLearnUpdate,
+  TransactionDrawer,
+} from './components/TransactionDrawer';
 import { EditTransactionModal } from './components/EditTransactionModal';
 import {
   ConfirmMutationModal,
   PendingMutation,
 } from './components/ConfirmMutationModal';
+import {
+  BatchActionMode,
+  BatchMutationModal,
+  BatchUpdateItemPayload,
+} from './components/BatchMutationModal';
 import { WriteSetupModal } from './components/WriteSetupModal';
 import { LoginGate } from './components/LoginGate';
 import { BrandAvatar } from './components/ThemeSettingsModal';
@@ -174,9 +191,18 @@ export default function App() {
 
   const [writeSetupOpen, setWriteSetupOpen] = useState(false);
   const [writeSetupError, setWriteSetupError] = useState<string | null>(null);
-  const [deferredDrafts, setDeferredDrafts] = useState<
-    DraftTransaction[] | null
-  >(null);
+  const [deferredDrafts, setDeferredDrafts] = useState<{
+    drafts: DraftTransaction[];
+    categoryUpdates?: CategoryLearnUpdate[];
+  } | null>(null);
+
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchModalMode, setBatchModalMode] = useState<BatchActionMode | null>(
+    null,
+  );
+  const [isSubmittingBatch, setIsSubmittingBatch] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
 
   const [appearance, setAppearance] = useState<AppearanceSettings>(() =>
     loadSavedAppearance(),
@@ -524,6 +550,12 @@ export default function App() {
       setEditingRecord(null);
       setPendingMutation(null);
       setCategoryModal(null);
+      setDeferredDrafts(null);
+      setIsSelectionMode(false);
+      setSelectedIds(new Set());
+      setBatchModalMode(null);
+      setIsSubmittingBatch(false);
+      setBatchError(null);
       setIsSettingsUnlocked(false);
       setActiveView('dashboard');
       setFilters(INITIAL_FILTERS);
@@ -685,12 +717,18 @@ export default function App() {
     [],
   );
 
+  const isConflictError = (err: unknown): boolean =>
+    err instanceof AppsScriptConflictError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { isConflict?: boolean }).isConflict === true);
+
   const enqueueBackgroundWrite = useCallback(
     (
       effectiveScriptUrl: string,
       task: () => Promise<void>,
       onSucceeded: () => void,
-      onFailed: (msg: string) => void,
+      onFailed: (msg: string, err?: unknown) => void,
     ) => {
       inFlightWritesRef.current += 1;
       writeQueueRef.current = writeQueueRef.current
@@ -708,7 +746,7 @@ export default function App() {
               err instanceof Error
                 ? err.message
                 : 'Gagal menyelaraskan ke Google Sheets.';
-            onFailed(msg);
+            onFailed(msg, err);
           } finally {
             inFlightWritesRef.current = Math.max(
               0,
@@ -800,7 +838,31 @@ export default function App() {
             `Baris ${op.originalRecord.rowIndex} di ${op.originalRecord.sheetTitle} berhasil diperbarui.`,
           );
         },
-        (msg) => {
+        (msg, err) => {
+          if (isConflictError(err)) {
+            const nextOps = updatePendingOps((prev) =>
+              prev.filter((item) => item.opId !== op.opId),
+            );
+            setTransactions((prev) =>
+              applyPendingOpsToTransactions(
+                prev.map((r) =>
+                  r.id === op.recordId
+                    ? {
+                        ...op.originalRecord,
+                        clientKey: r.clientKey || op.originalRecord.clientKey,
+                        syncState: undefined,
+                        syncError: undefined,
+                        retryKind: undefined,
+                      }
+                    : r,
+                ),
+                nextOps,
+              ),
+            );
+            showToast(msg, 'error');
+            void fetchSheetData(true, effectiveScriptUrl, { silent: true });
+            return;
+          }
           updatePendingOps((prev) =>
             prev.map((item) =>
               item.opId === op.opId
@@ -815,7 +877,13 @@ export default function App() {
         },
       );
     },
-    [enqueueBackgroundWrite, getAdjustedRowIndex, showToast, updatePendingOps],
+    [
+      enqueueBackgroundWrite,
+      fetchSheetData,
+      getAdjustedRowIndex,
+      showToast,
+      updatePendingOps,
+    ],
   );
 
   const runDeleteOp = useCallback(
@@ -831,6 +899,7 @@ export default function App() {
             action: 'delete',
             sheetTitle: op.record.sheetTitle,
             rowIndex: adjustedRowIndex,
+            record: { ...op.record, rowIndex: adjustedRowIndex },
           });
         },
         () => {
@@ -847,7 +916,20 @@ export default function App() {
             `Baris ${op.record.rowIndex} dari ${op.record.sheetTitle} berhasil dihapus.`,
           );
         },
-        (msg) => {
+        (msg, err) => {
+          if (isConflictError(err)) {
+            const nextOps = updatePendingOps((prev) =>
+              prev.filter((item) => item.opId !== op.opId),
+            );
+            setTransactions((prev) => {
+              const exists = prev.some((r) => r.id === op.recordId);
+              const base = exists ? prev : [op.record, ...prev];
+              return applyPendingOpsToTransactions(base, nextOps);
+            });
+            showToast(msg, 'error');
+            void fetchSheetData(true, effectiveScriptUrl, { silent: true });
+            return;
+          }
           updatePendingOps((prev) =>
             prev.map((item) =>
               item.opId === op.opId
@@ -862,11 +944,21 @@ export default function App() {
         },
       );
     },
-    [enqueueBackgroundWrite, getAdjustedRowIndex, showToast, updatePendingOps],
+    [
+      enqueueBackgroundWrite,
+      fetchSheetData,
+      getAdjustedRowIndex,
+      showToast,
+      updatePendingOps,
+    ],
   );
 
   const executeBatchSave = useCallback(
-    async (drafts: DraftTransaction[], overrideScriptUrl?: string) => {
+    async (
+      drafts: DraftTransaction[],
+      overrideScriptUrl?: string,
+      categoryUpdates?: CategoryLearnUpdate[],
+    ) => {
       if (!bootstrap) return;
       const effectiveScriptUrl =
         overrideScriptUrl !== undefined ? overrideScriptUrl : appsScriptUrl;
@@ -935,8 +1027,73 @@ export default function App() {
       for (const op of newOps) {
         runAppendOp(op, effectiveScriptUrl);
       }
+
+      if (categoryUpdates && categoryUpdates.length > 0) {
+        const categorySheetTitle = bootstrap.categoryTabTitle || 'KATEGORI';
+        for (const catUpdate of categoryUpdates) {
+          if (!catUpdate.categoryName || catUpdate.keywords.length === 0) {
+            continue;
+          }
+          enqueueBackgroundWrite(
+            effectiveScriptUrl,
+            async () => {
+              const res = await appendCategoryKeywordsInSheet(
+                effectiveScriptUrl,
+                {
+                  sheetTitle: categorySheetTitle,
+                  categoryName: catUpdate.categoryName,
+                  keywords: catUpdate.keywords,
+                },
+              );
+              if (res.updatedGuide !== undefined) {
+                const targetLower = catUpdate.categoryName.trim().toLowerCase();
+                setBootstrap((prev) => {
+                  if (!prev) return prev;
+                  const nextRules = prev.categories.rules.map((rule) =>
+                    rule.name.trim().toLowerCase() === targetLower
+                      ? {
+                          ...rule,
+                          guide: res.updatedGuide || rule.guide,
+                          rowIndex: res.rowIndex ?? rule.rowIndex,
+                        }
+                      : rule,
+                  );
+                  return {
+                    ...prev,
+                    categories: {
+                      ...prev.categories,
+                      rules: nextRules,
+                    },
+                  };
+                });
+              }
+              if (res.addedKeywords.length > 0) {
+                showToast(
+                  `Transaksi tersimpan · Keterangan "${catUpdate.categoryName}" ditambah: ${res.addedKeywords.join(', ')}.`,
+                );
+              }
+            },
+            () => {
+              // Toast already handled when new keywords are added
+            },
+            (msg) => {
+              showToast(
+                `Transaksi tersimpan, namun gagal menambah keterangan "${catUpdate.categoryName}": ${msg}`,
+                'error',
+              );
+            },
+          );
+        }
+      }
     },
-    [appsScriptUrl, bootstrap, runAppendOp, updatePendingOps],
+    [
+      appsScriptUrl,
+      bootstrap,
+      enqueueBackgroundWrite,
+      runAppendOp,
+      showToast,
+      updatePendingOps,
+    ],
   );
 
   const executePendingMutation = useCallback(
@@ -1116,14 +1273,17 @@ export default function App() {
     [updatePendingOps],
   );
 
-  const handleSaveBatch = async (drafts: DraftTransaction[]) => {
+  const handleSaveBatch = async (
+    drafts: DraftTransaction[],
+    categoryUpdates?: CategoryLearnUpdate[],
+  ) => {
     if (!canWriteDirectly) {
-      setDeferredDrafts(drafts);
+      setDeferredDrafts({ drafts, categoryUpdates });
       setWriteSetupError(null);
       setWriteSetupOpen(true);
       return;
     }
-    await executeBatchSave(drafts);
+    await executeBatchSave(drafts, undefined, categoryUpdates);
   };
 
   const handleConfirmMutation = async () => {
@@ -1332,7 +1492,11 @@ export default function App() {
     showToast('URL Apps Script berhasil diperbarui.');
 
     if (deferredDrafts) {
-      await executeBatchSave(deferredDrafts, newUrl);
+      await executeBatchSave(
+        deferredDrafts.drafts,
+        newUrl,
+        deferredDrafts.categoryUpdates,
+      );
     } else if (pendingMutation) {
       await executePendingMutation(pendingMutation, newUrl);
     } else {
@@ -1527,7 +1691,238 @@ export default function App() {
     struktur: 'Pengaturan',
   };
 
+  const allowSelection =
+    activeView === 'pengeluaran' || activeView === 'pemasukan';
+
+  const selectedRecords = useMemo(() => {
+    if (!allowSelection || selectedIds.size === 0) return [];
+    return filteredTransactions.filter(
+      (tx) => !tx.syncState && tx.rowIndex >= 2 && selectedIds.has(tx.id),
+    );
+  }, [allowSelection, filteredTransactions, selectedIds]);
+
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const validSet = new Set(
+      transactions
+        .filter((tx) => !tx.syncState && tx.rowIndex >= 2)
+        .map((tx) => tx.id),
+    );
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validSet.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [transactions, selectedIds.size]);
+
+  const handleToggleSelectionMode = useCallback(() => {
+    setIsSelectionMode((prev) => {
+      if (prev) {
+        setSelectedIds(new Set());
+        setBatchModalMode(null);
+        setBatchError(null);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleToggleSelectRow = useCallback((record: TransactionRecord) => {
+    if (record.syncState || record.rowIndex < 2) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(record.id)) {
+        next.delete(record.id);
+      } else {
+        next.add(record.id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleSelectAllVisible = useCallback(
+    (rows: TransactionRecord[]) => {
+      const selectable = rows.filter((r) => !r.syncState && r.rowIndex >= 2);
+      if (selectable.length === 0) return;
+      setSelectedIds((prev) => {
+        const allSelected = selectable.every((r) => prev.has(r.id));
+        const next = new Set(prev);
+        if (allSelected) {
+          selectable.forEach((r) => next.delete(r.id));
+        } else {
+          selectable.forEach((r) => next.add(r.id));
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleConfirmBatchDelete = useCallback(
+    async (recordsToDelete: TransactionRecord[]) => {
+      if (recordsToDelete.length === 0) return;
+      if (!canWriteDirectly) {
+        setWriteSetupError(null);
+        setWriteSetupOpen(true);
+        return;
+      }
+      if (inFlightWritesRef.current > 0) {
+        setBatchError(
+          'Mohon tunggu sebentar hingga sinkronisasi transaksi sebelumnya selesai.',
+        );
+        return;
+      }
+
+      const sheetTitle =
+        recordsToDelete[0]?.sheetTitle ||
+        (activeView === 'pemasukan'
+          ? bootstrap?.incomeTabTitle || INCOME_SHEET_TITLE
+          : bootstrap?.expenseTabTitle || EXPENSE_SHEET_TITLE);
+
+      setIsSubmittingBatch(true);
+      setBatchError(null);
+
+      try {
+        await batchDeleteViaAppsScript(appsScriptUrl, {
+          sheetTitle,
+          records: recordsToDelete,
+        });
+        const deletedIdSet = new Set(recordsToDelete.map((r) => r.id));
+        setTransactions((prev) => prev.filter((r) => !deletedIdSet.has(r.id)));
+        setBatchModalMode(null);
+        setIsSelectionMode(false);
+        setSelectedIds(new Set());
+        showToast(
+          `${recordsToDelete.length} transaksi berhasil dihapus dari ${sheetTitle}.`,
+        );
+        void fetchSheetData(true, appsScriptUrl, { silent: true });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghapus transaksi secara masal.';
+        if (isConflictError(err)) {
+          setBatchModalMode(null);
+          setIsSelectionMode(false);
+          setSelectedIds(new Set());
+          showToast(msg, 'error');
+          void fetchSheetData(true, appsScriptUrl, { silent: false });
+        } else {
+          setBatchError(msg);
+        }
+      } finally {
+        setIsSubmittingBatch(false);
+      }
+    },
+    [
+      activeView,
+      appsScriptUrl,
+      bootstrap?.expenseTabTitle,
+      bootstrap?.incomeTabTitle,
+      canWriteDirectly,
+      fetchSheetData,
+      showToast,
+    ],
+  );
+
+  const handleConfirmBatchUpdate = useCallback(
+    async (items: BatchUpdateItemPayload[]) => {
+      if (items.length === 0) return;
+      if (!canWriteDirectly) {
+        setWriteSetupError(null);
+        setWriteSetupOpen(true);
+        return;
+      }
+      if (inFlightWritesRef.current > 0) {
+        setBatchError(
+          'Mohon tunggu sebentar hingga sinkronisasi transaksi sebelumnya selesai.',
+        );
+        return;
+      }
+
+      const sheetTitle =
+        items[0]?.record.sheetTitle ||
+        (activeView === 'pemasukan'
+          ? bootstrap?.incomeTabTitle || INCOME_SHEET_TITLE
+          : bootstrap?.expenseTabTitle || EXPENSE_SHEET_TITLE);
+
+      setIsSubmittingBatch(true);
+      setBatchError(null);
+
+      try {
+        await batchUpdateViaAppsScript(appsScriptUrl, {
+          sheetTitle,
+          items,
+        });
+
+        const updatedMap = new Map<string, BatchUpdateItemPayload['updated']>();
+        for (const item of items) {
+          updatedMap.set(item.record.id, item.updated);
+        }
+        setTransactions((prev) =>
+          prev.map((row) => {
+            const next = updatedMap.get(row.id);
+            if (!next) return row;
+            return {
+              ...row,
+              date: next.date,
+              rawDate: next.date,
+              category: row.type === 'pemasukan' ? '' : next.category,
+              amount: next.amount,
+              description: next.description,
+            };
+          }),
+        );
+
+        setBatchModalMode(null);
+        setIsSelectionMode(false);
+        setSelectedIds(new Set());
+        showToast(
+          `${items.length} transaksi berhasil diperbarui di ${sheetTitle}.`,
+        );
+        void fetchSheetData(true, appsScriptUrl, { silent: true });
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Gagal memperbarui transaksi secara masal.';
+        if (isConflictError(err)) {
+          setBatchModalMode(null);
+          setIsSelectionMode(false);
+          setSelectedIds(new Set());
+          showToast(msg, 'error');
+          void fetchSheetData(true, appsScriptUrl, { silent: false });
+        } else {
+          setBatchError(msg);
+        }
+      } finally {
+        setIsSubmittingBatch(false);
+      }
+    },
+    [
+      activeView,
+      appsScriptUrl,
+      bootstrap?.expenseTabTitle,
+      bootstrap?.incomeTabTitle,
+      canWriteDirectly,
+      fetchSheetData,
+      showToast,
+    ],
+  );
+
   const handleSelectView = (nextView: NavView) => {
+    if (nextView !== activeView) {
+      setIsSelectionMode(false);
+      setSelectedIds(new Set());
+      setBatchModalMode(null);
+      setBatchError(null);
+    }
     if (
       activeView === 'struktur' &&
       nextView !== 'struktur' &&
@@ -2354,6 +2749,12 @@ export default function App() {
                     sortDir={filters.sortDir}
                     filterResetKey={filterResetKey}
                     cardBgClass={activeCardClass}
+                    allowSelection={allowSelection}
+                    isSelectionMode={allowSelection && isSelectionMode}
+                    selectedIds={selectedIds}
+                    onToggleSelectionMode={handleToggleSelectionMode}
+                    onToggleSelectRow={handleToggleSelectRow}
+                    onToggleSelectAllVisible={handleToggleSelectAllVisible}
                     onToggleSort={handleToggleSort}
                     onEdit={(record) => setEditingRecord(record)}
                     onDelete={(record) => {
@@ -2452,6 +2853,93 @@ export default function App() {
         </div>
       </nav>
 
+      {/* Floating Bulk Selection Action Bar (Tabs Keluar & Masuk) */}
+      <AnimatePresence>
+        {allowSelection &&
+          isSelectionMode &&
+          selectedRecords.length > 0 &&
+          !batchModalMode && (
+            <motion.div
+              initial={{ opacity: 0, y: 18, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.97 }}
+              transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+              role="region"
+              aria-label="Aksi transaksi terpilih"
+              className="fixed bottom-16 lg:bottom-6 left-3 right-3 sm:left-1/2 sm:-translate-x-1/2 sm:right-auto sm:w-auto sm:max-w-[92vw] z-40"
+            >
+              <div className="bg-slate-900 text-white border border-slate-700/80 rounded-2xl shadow-xl px-2.5 py-2 flex items-center gap-2 overflow-x-auto">
+                <div className="flex items-center gap-1.5 pl-1 pr-2 border-r border-slate-700/80 shrink-0">
+                  <CheckSquare className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="text-xs font-semibold font-mono tabular-nums whitespace-nowrap">
+                    {selectedRecords.length} dipilih
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    aria-label="Kosongkan pilihan"
+                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchError(null);
+                      setBatchModalMode('edit-details');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Pencil className="w-3.5 h-3.5 shrink-0" />
+                    <span>Edit Keterangan</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchError(null);
+                      setBatchModalMode('edit-date');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Calendar className="w-3.5 h-3.5 shrink-0" />
+                    <span>Edit Tanggal</span>
+                  </button>
+
+                  {activeView === 'pengeluaran' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatchError(null);
+                        setBatchModalMode('edit-category');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Tag className="w-3.5 h-3.5 shrink-0" />
+                      <span>Edit Kategori</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchError(null);
+                      setBatchModalMode('delete');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[36px] rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Hapus</span>
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+      </AnimatePresence>
+
       {/* Drawers & Modals */}
       {bootstrap && (
         <TransactionDrawer
@@ -2487,6 +2975,22 @@ export default function App() {
         }}
         onConfirm={() => void handleConfirmMutation()}
       />
+
+      {bootstrap && (
+        <BatchMutationModal
+          mode={batchModalMode}
+          records={selectedRecords}
+          categories={bootstrap.categories}
+          isSubmitting={isSubmittingBatch}
+          errorMessage={batchError}
+          onClose={() => {
+            setBatchModalMode(null);
+            setBatchError(null);
+          }}
+          onConfirmDelete={handleConfirmBatchDelete}
+          onConfirmUpdate={handleConfirmBatchUpdate}
+        />
+      )}
 
       <WriteSetupModal
         isOpen={writeSetupOpen}

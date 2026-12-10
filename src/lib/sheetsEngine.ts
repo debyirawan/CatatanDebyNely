@@ -25,7 +25,11 @@ import {
   getInMemorySessionToken,
   notifySessionExpired,
 } from './authSession';
-import { isLegacyAppsScriptError, postToAppsScript } from './appsScriptClient';
+import {
+  AppsScriptConflictError,
+  isLegacyAppsScriptError,
+  postToAppsScript,
+} from './appsScriptClient';
 import { getLastUsedAiApi } from './aiParser';
 import { mergeCategoryIconsFromServer } from '../components/CategoryIcon';
 
@@ -319,6 +323,16 @@ export async function loadHistoryChunk(
   };
 }
 
+function buildExpectedRowSnapshot(record: TransactionRecord) {
+  return {
+    date: record.date,
+    rawDate: record.rawDate,
+    description: record.description,
+    category: record.type === 'pengeluaran' ? record.category : '',
+    amount: record.amount,
+  };
+}
+
 export async function writeViaAppsScript(
   appsScriptUrl: string | undefined,
   payload:
@@ -343,6 +357,7 @@ export async function writeViaAppsScript(
         action: 'delete';
         sheetTitle: string;
         rowIndex: number;
+        record?: TransactionRecord;
       },
 ): Promise<void> {
   let body: Record<string, unknown>;
@@ -373,6 +388,7 @@ export async function writeViaAppsScript(
       sheetTitle: payload.sheetTitle,
       rowIndex: payload.record.rowIndex,
       row,
+      expected: buildExpectedRowSnapshot(payload.record),
       token,
     };
   } else {
@@ -380,6 +396,9 @@ export async function writeViaAppsScript(
       action: 'delete',
       sheetTitle: payload.sheetTitle,
       rowIndex: payload.rowIndex,
+      ...(payload.record
+        ? { expected: buildExpectedRowSnapshot(payload.record) }
+        : {}),
       token,
     };
   }
@@ -391,6 +410,13 @@ export async function writeViaAppsScript(
       res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
     );
   }
+  if (res.conflict) {
+    clearSheetCache();
+    throw new AppsScriptConflictError(
+      res.error ||
+        'Data di Google Sheets baru saja berubah atau bergeser (kemungkinan dari Bot Telegram). Data telah disegarkan otomatis.',
+    );
+  }
   if (res.ok === false || res.error) {
     throw new Error(
       res.error ||
@@ -399,6 +425,156 @@ export async function writeViaAppsScript(
   }
 
   clearSheetCache();
+}
+
+export async function batchUpdateViaAppsScript(
+  appsScriptUrl: string | undefined,
+  payload: {
+    sheetTitle: string;
+    items: Array<{
+      record: TransactionRecord;
+      updated: {
+        date: string;
+        category: string;
+        amount: number;
+        description: string;
+      };
+    }>;
+  },
+): Promise<void> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript(appsScriptUrl, {
+    action: 'batchUpdate',
+    sheetTitle: payload.sheetTitle,
+    items: payload.items.map((item) => ({
+      rowIndex: item.record.rowIndex,
+      row: buildWriteRow(item.record.type, item.updated),
+      expected: buildExpectedRowSnapshot(item.record),
+    })),
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+  if (res.conflict) {
+    clearSheetCache();
+    throw new AppsScriptConflictError(
+      res.error ||
+        'Sebagian data yang dipilih baru saja berubah atau bergeser di Google Sheets. Pembaruan masal dibatalkan agar data tetap aman.',
+    );
+  }
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur Edit Masal memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu Pengaturan > Koneksi Apps Script lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal memperbarui transaksi secara masal.');
+  }
+
+  clearSheetCache();
+}
+
+export async function batchDeleteViaAppsScript(
+  appsScriptUrl: string | undefined,
+  payload: {
+    sheetTitle: string;
+    records: TransactionRecord[];
+  },
+): Promise<void> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript(appsScriptUrl, {
+    action: 'batchDelete',
+    sheetTitle: payload.sheetTitle,
+    items: payload.records.map((record) => ({
+      rowIndex: record.rowIndex,
+      expected: buildExpectedRowSnapshot(record),
+    })),
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+  if (res.conflict) {
+    clearSheetCache();
+    throw new AppsScriptConflictError(
+      res.error ||
+        'Sebagian data yang dipilih baru saja berubah atau bergeser di Google Sheets. Penghapusan masal dibatalkan demi keamanan data.',
+    );
+  }
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur Hapus Masal memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu Pengaturan > Koneksi Apps Script lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal menghapus transaksi secara masal.');
+  }
+
+  clearSheetCache();
+}
+
+export async function appendCategoryKeywordsInSheet(
+  appsScriptUrl: string | undefined,
+  payload: {
+    sheetTitle?: string;
+    categoryName: string;
+    keywords: string[];
+  },
+): Promise<{
+  rowIndex?: number;
+  updatedGuide?: string;
+  addedKeywords: string[];
+}> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    error?: string;
+    rowIndex?: number;
+    updatedGuide?: string;
+    addedKeywords?: string[];
+  }>(appsScriptUrl, {
+    action: 'appendCategoryKeywords',
+    sheetTitle: payload.sheetTitle || CATEGORY_SHEET_TITLE,
+    categoryName: payload.categoryName.trim(),
+    keywords: payload.keywords.map((k) => k.trim()).filter(Boolean),
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur pembaruan kata kunci kategori otomatis memerlukan kode Apps Script terbaru. Salin kode terbaru lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal memperbarui keterangan kategori otomatis.');
+  }
+
+  clearSheetCache();
+  return {
+    rowIndex: typeof res.rowIndex === 'number' ? res.rowIndex : undefined,
+    updatedGuide:
+      typeof res.updatedGuide === 'string' ? res.updatedGuide : undefined,
+    addedKeywords: Array.isArray(res.addedKeywords) ? res.addedKeywords : [],
+  };
 }
 
 export interface SaveCategoryPayload {
