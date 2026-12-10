@@ -809,7 +809,7 @@ function normalizeParsedItem(raw, categoryNames, fallbackDate) {
   }
 
   var description = String((raw && raw.description) || '').trim() || 'Transaksi';
-  var note = String((raw && raw.note) || '').trim();
+  var note = String((raw && raw.note) || '').replace(/\s+/g, ' ').trim();
 
   var result = {
     type: type,
@@ -826,7 +826,7 @@ function getDynamicParseConfig(text) {
   var len = String(text || '').length;
   if (len <= 180) {
     return {
-      maxTokens: 1024,
+      maxTokens: 1536,
       preferBudgetZero: true
     };
   }
@@ -1301,7 +1301,8 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
     '3. type: "pengeluaran"|"pemasukan" (default pengeluaran).',
     '4. category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "". Evaluasi tiap item; jika ada penerima/tujuan (untuk bapak/ibu/orang tua/keluarga/teman/kado/donasi), prioritaskan kategori penerima.',
     '5. amount: integer IDR ("3rb"/"3k"=3000, "10.000"=10000, "1.5jt"=1500000). ATURAN PERKALIAN KETAT: JANGAN PERNAH mengalikan qty x nominal ("ayam 2 3rb" -> amount WAJIB 3000, description "ayam 2"; "bakso 3 15rb" -> amount 15000). HANYA kalikan qty x harga jika ada tanda "@" ("ayam 2 @3rb" -> 6000) ATAU akhiran "an"/"-an" pada harga ("ayam 2 3rban", "ayam 2 3000-an" -> 6000).',
-    '6. date: YYYY-MM-DD (hari ini ' + refDate + '). description: ringkas & jelas per item.'
+    '6. date: YYYY-MM-DD (hari ini ' + refDate + '). description: ringkas & jelas per item.',
+    '7. note: WAJIB isi 1 kalimat alasan pemilihan kategori/jenis transaksi dengan bahasa Indonesia yang ramah, interaktif (orang pertama "Saya"), dan spesifik merujuk teks input & keterangan kategori (Kolom B). Contoh: "Saya masukkan ke kategori Keluarga karena ada nama Bapak Wawan di keterangan kategori.", "Saya masukkan ke kategori Makan & Minum karena tercatat jajan bakpao.", atau "Saya catat sebagai Pemasukan karena ini uang masuk dari gaji." Dilarang menulis kalimat generik.'
   ].join('\n');
 
   var userPrompt = [
@@ -1323,9 +1324,10 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
             date: { type: 'STRING' },
             description: { type: 'STRING' },
             category: { type: 'STRING' },
-            amount: { type: 'NUMBER' }
+            amount: { type: 'NUMBER' },
+            note: { type: 'STRING' }
           },
-          required: ['type', 'date', 'description', 'category', 'amount']
+          required: ['type', 'date', 'description', 'category', 'amount', 'note']
         }
       }
     },

@@ -21,7 +21,9 @@ import {
 } from 'lucide-react';
 import {
   CategoryCatalog,
+  CategoryRule,
   DraftTransaction,
+  ParsedAITransaction,
   TransactionType,
 } from '../types/finance';
 import { formatDisplayDate, formatIDR, getTodayISO } from '../lib/formatters';
@@ -42,6 +44,98 @@ interface TransactionDrawerProps {
   isSaving: boolean;
   onClose: () => void;
   onSaveBatch: (drafts: DraftTransaction[]) => Promise<void>;
+}
+
+const GUIDE_STOPWORDS = new Set([
+  'dan',
+  'atau',
+  'untuk',
+  'buat',
+  'yang',
+  'dari',
+  'ke',
+  'di',
+  'pada',
+  'dengan',
+  'dll',
+  'dsb',
+  'seperti',
+  'lainnya',
+  'umum',
+]);
+
+function buildInteractiveAiReason(
+  item: ParsedAITransaction,
+  originalText: string,
+  rules: CategoryRule[],
+): string {
+  const cleanedServerNote = (item.note || '')
+    .replace(/^ai\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (
+    cleanedServerNote &&
+    !/^kategori kolom a dipilih gemini ai$/i.test(cleanedServerNote) &&
+    !/^pemasukan terdeteksi gemini ai$/i.test(cleanedServerNote)
+  ) {
+    return cleanedServerNote;
+  }
+
+  const desc = (item.description || '').trim();
+  const contextText = `${desc} ${originalText}`.trim();
+  const contextLower = contextText.toLowerCase();
+
+  if (item.type === 'pemasukan') {
+    return desc
+      ? `Saya catat sebagai Pemasukan karena tercatat "${desc}".`
+      : 'Saya catat sebagai Pemasukan berdasarkan catatan Anda.';
+  }
+
+  const targetCat = (item.category || '').trim();
+  const matchedRule = rules.find(
+    (r) => r.name.trim().toLowerCase() === targetCat.toLowerCase(),
+  );
+  const guideRaw = (matchedRule?.guide || '').trim();
+
+  if (guideRaw) {
+    const rawPhrases = guideRaw
+      .split(/[,;/|\n•]+/)
+      .map((s) => s.replace(/^[\s\-–—.:()]+|[\s\-–—.:()]+$/g, '').trim())
+      .filter((s) => s.length >= 2);
+
+    const uniquePhrases = Array.from(new Set(rawPhrases)).sort(
+      (a, b) => b.length - a.length,
+    );
+
+    const directPhraseMatch = uniquePhrases.find((phrase) =>
+      contextLower.includes(phrase.toLowerCase()),
+    );
+    if (directPhraseMatch) {
+      return `Saya masukkan ke kategori ${targetCat} karena ada "${directPhraseMatch}" di keterangan kategori.`;
+    }
+
+    const tokenCandidates = guideRaw
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 3 && !GUIDE_STOPWORDS.has(w));
+    const matchedWord = tokenCandidates.find((w) => contextLower.includes(w));
+    if (matchedWord) {
+      return `Saya masukkan ke kategori ${targetCat} karena kata "${matchedWord}" cocok dengan keterangan kategori.`;
+    }
+
+    const shortGuide =
+      guideRaw.length > 64 ? `${guideRaw.slice(0, 61).trim()}...` : guideRaw;
+    return `Saya masukkan ke kategori ${targetCat} karena "${desc || originalText}" sesuai dengan keterangan kategori (${shortGuide}).`;
+  }
+
+  if (targetCat) {
+    return desc
+      ? `Saya masukkan ke kategori ${targetCat} karena "${desc}" paling cocok dengan kategori ini.`
+      : `Saya masukkan ke kategori ${targetCat} sesuai konteks catatan Anda.`;
+  }
+
+  return 'Saya pilihkan kategori yang paling sesuai dengan catatan Anda.';
 }
 
 function createDraftRow(
@@ -206,6 +300,12 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         if (row.tempId !== tempId) return row;
         const next = { ...row, ...patch };
         if (
+          (patch.type !== undefined && patch.type !== row.type) ||
+          (patch.category !== undefined && patch.category !== row.category)
+        ) {
+          next.aiNote = undefined;
+        }
+        if (
           patch.type === 'pengeluaran' &&
           !next.category &&
           categories.categories.length > 0
@@ -344,11 +444,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         category: item.type === 'pengeluaran' ? item.category : '',
         amount: String(item.amount),
         description: item.description,
-        aiNote:
-          item.note ||
-          (item.type === 'pengeluaran'
-            ? 'Kategori Kolom A dipilih Gemini AI'
-            : 'Pemasukan terdeteksi Gemini AI'),
+        aiNote: buildInteractiveAiReason(item, trimmed, categories.rules),
         aiModel: item.aiModel || fallbackModel || undefined,
       }));
 
@@ -581,8 +677,12 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                         </div>
 
                         {row.aiNote && (
-                          <div className="text-[11px] text-[#1E3A8A] bk-accent-text leading-snug">
-                            AI: {row.aiNote}
+                          <div className="flex items-start gap-1.5 rounded-lg border border-blue-100 bg-blue-50/70 px-2.5 py-1.5 text-[11px] text-[#1E3A8A] bk-accent-soft leading-snug">
+                            <Sparkles className="w-3 h-3 mt-0.5 shrink-0" />
+                            <span>
+                              <strong className="font-semibold">AI:</strong>{' '}
+                              {row.aiNote}
+                            </span>
                           </div>
                         )}
 
