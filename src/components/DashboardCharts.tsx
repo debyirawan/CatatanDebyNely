@@ -1,6 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  ArrowDownRight,
+  ArrowLeftRight,
+  ArrowUpRight,
+  CalendarRange,
+  ChevronDown,
+  ChevronUp,
+  Minus,
+} from 'lucide-react';
 import {
   CategoryAggregate,
   MonthlyAggregate,
@@ -12,6 +20,7 @@ import {
   formatDisplayDate,
   formatIDR,
   formatMonthLabel,
+  getMonthBounds,
   getTodayISO,
 } from '../lib/formatters';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
@@ -34,15 +43,33 @@ function getRelativeDayTag(isoDate: string, todayIso: string): string {
   return '';
 }
 
+function formatPctDelta(current: number, previous: number): string {
+  if (previous <= 0) {
+    return current > 0 ? 'Baru' : '0%';
+  }
+  const pct = ((current - previous) / previous) * 100;
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(1)}%`;
+}
+
+function formatAmountDelta(diff: number): string {
+  if (diff === 0) return 'Rp0';
+  const prefix = diff > 0 ? '+' : '-';
+  return `${prefix}${formatCompactIDR(Math.abs(diff))}`;
+}
+
 interface DashboardChartsProps {
   transactions: TransactionRecord[];
+  allTransactions?: TransactionRecord[];
   overallSummary: OverallSummary | null;
   useOverallSummary: boolean;
   isLoading: boolean;
   selectedCategory?: string;
   onSelectCategory?: (category: string) => void;
+  onSelectMonth?: (monthKey: string) => void;
   accentBarClass?: string;
   cardBgClass?: string;
+  sectionMode?: 'all' | 'summary' | 'trends';
 }
 
 interface MonthlyBucket {
@@ -50,6 +77,8 @@ interface MonthlyBucket {
   label: string;
   income: number;
   expense: number;
+  incomeCount: number;
+  expenseCount: number;
 }
 
 interface DailyBucket {
@@ -67,13 +96,16 @@ interface DailyBucket {
 
 export const DashboardCharts: React.FC<DashboardChartsProps> = ({
   transactions,
+  allTransactions,
   overallSummary,
   useOverallSummary,
   isLoading,
   selectedCategory = 'all',
   onSelectCategory,
+  onSelectMonth,
   accentBarClass = 'bg-[#1E3A8A] bk-accent-bg',
   cardBgClass = 'bg-white border-slate-200',
+  sectionMode = 'all',
 }) => {
   const [monthRange, setMonthRange] = useState<'all' | '12m'>('all');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string | null>(null);
@@ -84,26 +116,49 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
   const [showAllDays, setShowAllDays] = useState(false);
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
 
-  const allMonthlyData = useMemo<MonthlyBucket[]>(() => {
-    if (useOverallSummary && overallSummary) {
+  const [comparisonTab, setComparisonTab] = useState<'pair' | 'table'>('pair');
+  const [compareMonthA, setCompareMonthA] = useState<string>('');
+  const [compareMonthB, setCompareMonthB] = useState<string>('');
+  const hasUserPickedCompareRef = useRef(false);
+  const [showAllComparisonCats, setShowAllComparisonCats] = useState(false);
+  const [showAllComparisonMonths, setShowAllComparisonMonths] = useState(false);
+
+  const currentMonthKey = useMemo(() => getMonthBounds(0).start.slice(0, 7), []);
+  const previousMonthKey = useMemo(() => getMonthBounds(-1).start.slice(0, 7), []);
+
+  const globalMonthlyBuckets = useMemo<MonthlyBucket[]>(() => {
+    if (overallSummary && overallSummary.monthly.length > 0) {
       return overallSummary.monthly.map((m: MonthlyAggregate) => ({
         monthKey: m.monthKey,
         label: formatMonthLabel(m.monthKey),
         income: m.income,
         expense: m.expense,
+        incomeCount: m.incomeCount,
+        expenseCount: m.expenseCount,
       }));
     }
 
-    const map = new Map<string, { income: number; expense: number }>();
-    for (const tx of transactions) {
+    const src = allTransactions || transactions;
+    const map = new Map<
+      string,
+      { income: number; expense: number; incomeCount: number; expenseCount: number }
+    >();
+    for (const tx of src) {
       const monthKey =
         tx.date && /^\d{4}-\d{2}/.test(tx.date) ? tx.date.slice(0, 7) : '';
       if (!monthKey) continue;
-      const entry = map.get(monthKey) || { income: 0, expense: 0 };
+      const entry = map.get(monthKey) || {
+        income: 0,
+        expense: 0,
+        incomeCount: 0,
+        expenseCount: 0,
+      };
       if (tx.type === 'pemasukan') {
         entry.income += tx.amount;
+        entry.incomeCount += 1;
       } else {
         entry.expense += tx.amount;
+        entry.expenseCount += 1;
       }
       map.set(monthKey, entry);
     }
@@ -117,9 +172,70 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
           label: formatMonthLabel(monthKey),
           income: val.income,
           expense: val.expense,
+          incomeCount: val.incomeCount,
+          expenseCount: val.expenseCount,
         };
       });
-  }, [transactions, overallSummary, useOverallSummary]);
+  }, [overallSummary, allTransactions, transactions]);
+
+  const filteredMonthlyBuckets = useMemo<MonthlyBucket[]>(() => {
+    const map = new Map<
+      string,
+      { income: number; expense: number; incomeCount: number; expenseCount: number }
+    >();
+    for (const tx of transactions) {
+      const monthKey =
+        tx.date && /^\d{4}-\d{2}/.test(tx.date) ? tx.date.slice(0, 7) : '';
+      if (!monthKey) continue;
+      const entry = map.get(monthKey) || {
+        income: 0,
+        expense: 0,
+        incomeCount: 0,
+        expenseCount: 0,
+      };
+      if (tx.type === 'pemasukan') {
+        entry.income += tx.amount;
+        entry.incomeCount += 1;
+      } else {
+        entry.expense += tx.amount;
+        entry.expenseCount += 1;
+      }
+      map.set(monthKey, entry);
+    }
+
+    return Array.from(map.keys())
+      .sort()
+      .map((monthKey) => {
+        const val = map.get(monthKey)!;
+        return {
+          monthKey,
+          label: formatMonthLabel(monthKey),
+          income: val.income,
+          expense: val.expense,
+          incomeCount: val.incomeCount,
+          expenseCount: val.expenseCount,
+        };
+      });
+  }, [transactions]);
+
+  const allMonthlyData = useMemo<MonthlyBucket[]>(() => {
+    if (useOverallSummary) {
+      return globalMonthlyBuckets;
+    }
+    if (
+      filteredMonthlyBuckets.length <= 1 &&
+      selectedCategory === 'all' &&
+      globalMonthlyBuckets.length > filteredMonthlyBuckets.length
+    ) {
+      return globalMonthlyBuckets;
+    }
+    return filteredMonthlyBuckets;
+  }, [
+    useOverallSummary,
+    globalMonthlyBuckets,
+    filteredMonthlyBuckets,
+    selectedCategory,
+  ]);
 
   const monthlyData = useMemo(() => {
     if (monthRange === '12m' && allMonthlyData.length > 12) {
@@ -132,6 +248,110 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
     () => monthlyData.find((m) => m.monthKey === selectedMonthKey) || null,
     [monthlyData, selectedMonthKey],
   );
+
+  const comparisonMonthlyBuckets = useMemo<MonthlyBucket[]>(() => {
+    if (globalMonthlyBuckets.length === 0) return [];
+    const hasCurrent = globalMonthlyBuckets.some(
+      (m) => m.monthKey === currentMonthKey,
+    );
+    if (hasCurrent) return globalMonthlyBuckets;
+    return [
+      ...globalMonthlyBuckets,
+      {
+        monthKey: currentMonthKey,
+        label: formatMonthLabel(currentMonthKey),
+        income: 0,
+        expense: 0,
+        incomeCount: 0,
+        expenseCount: 0,
+      },
+    ].sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+  }, [globalMonthlyBuckets, currentMonthKey]);
+
+  useEffect(() => {
+    if (comparisonMonthlyBuckets.length === 0) return;
+    const keys = comparisonMonthlyBuckets.map((m) => m.monthKey);
+    const defaultB = keys.includes(currentMonthKey)
+      ? currentMonthKey
+      : keys[keys.length - 1];
+    const earlierKeys = keys.filter((k) => k < defaultB);
+    const defaultA = keys.includes(previousMonthKey)
+      ? previousMonthKey
+      : earlierKeys.length > 0
+        ? earlierKeys[earlierKeys.length - 1]
+        : keys.length >= 2
+          ? keys[keys.length - 2]
+          : defaultB;
+
+    if (!hasUserPickedCompareRef.current) {
+      setCompareMonthB(defaultB);
+      setCompareMonthA(defaultA);
+      return;
+    }
+
+    setCompareMonthB((prev) => (prev && keys.includes(prev) ? prev : defaultB));
+    setCompareMonthA((prev) => (prev && keys.includes(prev) ? prev : defaultA));
+  }, [comparisonMonthlyBuckets, currentMonthKey, previousMonthKey]);
+
+  const monthMapByKey = useMemo(() => {
+    const map = new Map<string, MonthlyBucket>();
+    for (const m of comparisonMonthlyBuckets) {
+      map.set(m.monthKey, m);
+    }
+    return map;
+  }, [comparisonMonthlyBuckets]);
+
+  const bucketA = monthMapByKey.get(compareMonthA) || null;
+  const bucketB = monthMapByKey.get(compareMonthB) || null;
+
+  const categoryComparisonRows = useMemo(() => {
+    const src = allTransactions || transactions;
+    if (!compareMonthA || !compareMonthB) return [];
+
+    const catMap = new Map<string, { amountA: number; amountB: number }>();
+    for (const tx of src) {
+      if (tx.type !== 'pengeluaran') continue;
+      const mk = tx.date && /^\d{4}-\d{2}/.test(tx.date) ? tx.date.slice(0, 7) : '';
+      if (mk !== compareMonthA && mk !== compareMonthB) continue;
+      const cat = tx.category || 'Tanpa Kategori';
+      const cur = catMap.get(cat) || { amountA: 0, amountB: 0 };
+      if (mk === compareMonthA) cur.amountA += tx.amount;
+      if (mk === compareMonthB) cur.amountB += tx.amount;
+      catMap.set(cat, cur);
+    }
+
+    return Array.from(catMap.entries())
+      .map(([category, vals]) => ({
+        category,
+        amountA: vals.amountA,
+        amountB: vals.amountB,
+        diff: vals.amountB - vals.amountA,
+        absDiff: Math.abs(vals.amountB - vals.amountA),
+      }))
+      .sort((a, b) => b.absDiff - a.absDiff || b.amountB - a.amountB);
+  }, [allTransactions, transactions, compareMonthA, compareMonthB]);
+
+  const monthOverMonthRows = useMemo(() => {
+    const asc = comparisonMonthlyBuckets;
+    const rows = asc.map((cur, idx) => {
+      const prev = idx > 0 ? asc[idx - 1] : null;
+      const net = cur.income - cur.expense;
+      const prevNet = prev ? prev.income - prev.expense : 0;
+      const ratio = cur.income > 0 ? (cur.expense / cur.income) * 100 : null;
+      return {
+        ...cur,
+        net,
+        ratio,
+        prevMonthKey: prev ? prev.monthKey : null,
+        incomeDiff: prev ? cur.income - prev.income : 0,
+        expenseDiff: prev ? cur.expense - prev.expense : 0,
+        netDiff: prev ? net - prevNet : 0,
+        prevIncome: prev ? prev.income : 0,
+        prevExpense: prev ? prev.expense : 0,
+      };
+    });
+    return rows.reverse();
+  }, [comparisonMonthlyBuckets]);
 
   const categoryBreakdown = useMemo<CategoryAggregate[]>(() => {
     if (useOverallSummary && overallSummary) {
@@ -229,12 +449,32 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
 
   const visibleDays = showAllDays ? dailySummary : dailySummary.slice(0, 10);
 
+  const showTrends = sectionMode !== 'summary';
+  const showSummary = sectionMode !== 'trends';
+  const isStandaloneTrends = sectionMode === 'trends';
+  const isStandaloneSummary = sectionMode === 'summary';
+
   if (isLoading) {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse" />
-        <div className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse" />
-        <div className="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-5 h-[240px] animate-pulse" />
+        {showTrends && (
+          <>
+            <div
+              className={`${isStandaloneTrends ? 'lg:col-span-12' : 'lg:col-span-7'} bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse`}
+            />
+            {isStandaloneTrends && (
+              <div className="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse" />
+            )}
+          </>
+        )}
+        {showSummary && (
+          <>
+            <div
+              className={`${isStandaloneSummary ? 'lg:col-span-12' : 'lg:col-span-5'} bg-white border border-slate-200 rounded-2xl p-5 h-[280px] animate-pulse`}
+            />
+            <div className="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-5 h-[240px] animate-pulse" />
+          </>
+        )}
       </div>
     );
   }
@@ -244,20 +484,24 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
     ...monthlyData.flatMap((d) => [d.income, d.expense]),
   );
 
-  const chartWidth = 540;
-  const chartHeight = 205;
+  const chartWidth = isStandaloneTrends ? 760 : 540;
+  const chartHeight = isStandaloneTrends ? 235 : 205;
   const padLeft = 56;
   const padRight = 10;
   const padTop = 12;
   const padBottom = 28;
   const plotWidth = chartWidth - padLeft - padRight;
   const plotHeight = chartHeight - padTop - padBottom;
-  const labelStep = Math.max(1, Math.ceil(monthlyData.length / 6));
+  const labelStep = Math.max(
+    1,
+    Math.ceil(monthlyData.length / (isStandaloneTrends ? 10 : 6)),
+  );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      {/* Left: Responsive Monthly Cashflow Bar Chart (zero horizontal overflow) */}
-      <section className={`lg:col-span-7 ${cardBgClass} border rounded-2xl p-4 sm:p-5 flex flex-col justify-between min-w-0`}>
+      {/* Left / Full: Responsive Monthly Cashflow Bar Chart (zero horizontal overflow) */}
+      {showTrends && (
+      <section className={`${isStandaloneTrends ? 'lg:col-span-12' : 'lg:col-span-7'} ${cardBgClass} border rounded-2xl p-4 sm:p-5 flex flex-col justify-between min-w-0`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
@@ -347,7 +591,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
             <div className="w-full overflow-hidden">
               <svg
                 viewBox={`0 0 ${chartWidth} ${chartHeight}`}
-                className="w-full h-auto max-h-[220px]"
+                className={`w-full h-auto ${isStandaloneTrends ? 'max-h-[270px]' : 'max-h-[220px]'}`}
                 role="img"
                 aria-label="Grafik tren pemasukan dan pengeluaran bulanan"
               >
@@ -449,9 +693,11 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
           </div>
         )}
       </section>
+      )}
 
-      {/* Right: Full Expense Category Breakdown */}
-      <section className={`lg:col-span-5 ${cardBgClass} border rounded-2xl p-4 sm:p-5 flex flex-col min-w-0`}>
+      {/* Right / Full: Full Expense Category Breakdown */}
+      {showSummary && (
+      <section className={`${isStandaloneSummary ? 'lg:col-span-12' : 'lg:col-span-5'} ${cardBgClass} border rounded-2xl p-4 sm:p-5 flex flex-col min-w-0`}>
         <div className="mb-3">
           <button
             type="button"
@@ -649,8 +895,595 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
           </div>
         )}
       </section>
+      )}
+
+      {/* Middle: Perbandingan Tiap Bulan */}
+      {showTrends && comparisonMonthlyBuckets.length > 0 && (
+        <section className={`lg:col-span-12 ${cardBgClass} border rounded-2xl p-4 sm:p-5 min-w-0 space-y-4`}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className="w-8 h-8 rounded-xl bg-blue-50 border border-blue-200/80 flex items-center justify-center shrink-0 mt-0.5">
+                <CalendarRange className="w-4 h-4 text-[#1E3A8A] bk-accent-text" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900">
+                  Perbandingan Tiap Bulan ({comparisonMonthlyBuckets.length} Bulan)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Bandingkan pemasukan, pengeluaran, selisih bersih, dan kategori antar bulan
+                </p>
+              </div>
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl self-start sm:self-auto shrink-0">
+              <button
+                type="button"
+                onClick={() => setComparisonTab('pair')}
+                className={`px-3 py-1.5 min-h-[34px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  comparisonTab === 'pair'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Bandingkan 2 Bulan
+              </button>
+              <button
+                type="button"
+                onClick={() => setComparisonTab('table')}
+                className={`px-3 py-1.5 min-h-[34px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                  comparisonTab === 'table'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Rekap Bulan ke Bulan
+              </button>
+            </div>
+          </div>
+
+          {comparisonTab === 'pair' ? (
+            <div className="space-y-4">
+              {/* Month A vs Month B Selectors */}
+              <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-end gap-2.5">
+                <div>
+                  <label
+                    htmlFor="compare-month-a"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Bulan Pembanding (Awal)
+                  </label>
+                  <select
+                    id="compare-month-a"
+                    value={compareMonthA}
+                    onChange={(e) => {
+                      hasUserPickedCompareRef.current = true;
+                      setCompareMonthA(e.target.value);
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                  >
+                    {[...comparisonMonthlyBuckets].reverse().map((m) => (
+                      <option key={`a-${m.monthKey}`} value={m.monthKey}>
+                        {m.label}
+                        {m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (
+                        {m.expenseCount + m.incomeCount} transaksi)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    hasUserPickedCompareRef.current = true;
+                    const prevA = compareMonthA;
+                    setCompareMonthA(compareMonthB);
+                    setCompareMonthB(prevA);
+                  }}
+                  title="Tukar bulan pembanding"
+                  aria-label="Tukar bulan pembanding"
+                  className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  <span className="sm:hidden">Tukar Bulan</span>
+                </button>
+
+                <div>
+                  <label
+                    htmlFor="compare-month-b"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Bulan Utama (Dibandingkan)
+                  </label>
+                  <select
+                    id="compare-month-b"
+                    value={compareMonthB}
+                    onChange={(e) => {
+                      hasUserPickedCompareRef.current = true;
+                      setCompareMonthB(e.target.value);
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                  >
+                    {[...comparisonMonthlyBuckets].reverse().map((m) => (
+                      <option key={`b-${m.monthKey}`} value={m.monthKey}>
+                        {m.label}
+                        {m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (
+                        {m.expenseCount + m.incomeCount} transaksi)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {bucketA && bucketB && (
+                <>
+                  {/* 4 Metric Deltas */}
+                  {(() => {
+                    const incDiff = bucketB.income - bucketA.income;
+                    const expDiff = bucketB.expense - bucketA.expense;
+                    const netA = bucketA.income - bucketA.expense;
+                    const netB = bucketB.income - bucketB.expense;
+                    const netDiff = netB - netA;
+                    const ratioA =
+                      bucketA.income > 0
+                        ? (bucketA.expense / bucketA.income) * 100
+                        : null;
+                    const ratioB =
+                      bucketB.income > 0
+                        ? (bucketB.expense / bucketB.income) * 100
+                        : null;
+                    const ratioDiff =
+                      ratioA !== null && ratioB !== null
+                        ? ratioB - ratioA
+                        : null;
+
+                    return (
+                      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                          <div className="text-[11px] font-medium text-slate-500">
+                            Pemasukan
+                          </div>
+                          <div className="font-mono tabular-nums text-sm sm:text-base font-bold text-emerald-700 truncate">
+                            {formatIDR(bucketB.income)}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                            vs {bucketA.label}: {formatCompactIDR(bucketA.income)}
+                          </div>
+                          <div
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono tabular-nums ${
+                              incDiff > 0
+                                ? 'text-emerald-700'
+                                : incDiff < 0
+                                  ? 'text-red-700'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {incDiff > 0 ? (
+                              <ArrowUpRight className="w-3 h-3" />
+                            ) : incDiff < 0 ? (
+                              <ArrowDownRight className="w-3 h-3" />
+                            ) : (
+                              <Minus className="w-3 h-3" />
+                            )}
+                            <span>
+                              {formatAmountDelta(incDiff)} (
+                              {formatPctDelta(bucketB.income, bucketA.income)})
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                          <div className="text-[11px] font-medium text-slate-500">
+                            Pengeluaran
+                          </div>
+                          <div className="font-mono tabular-nums text-sm sm:text-base font-bold text-red-700 truncate">
+                            {formatIDR(bucketB.expense)}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                            vs {bucketA.label}: {formatCompactIDR(bucketA.expense)}
+                          </div>
+                          <div
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono tabular-nums ${
+                              expDiff < 0
+                                ? 'text-emerald-700'
+                                : expDiff > 0
+                                  ? 'text-red-700'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {expDiff > 0 ? (
+                              <ArrowUpRight className="w-3 h-3" />
+                            ) : expDiff < 0 ? (
+                              <ArrowDownRight className="w-3 h-3" />
+                            ) : (
+                              <Minus className="w-3 h-3" />
+                            )}
+                            <span>
+                              {formatAmountDelta(expDiff)} (
+                              {formatPctDelta(bucketB.expense, bucketA.expense)})
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                          <div className="text-[11px] font-medium text-slate-500">
+                            Selisih Bersih
+                          </div>
+                          <div
+                            className={`font-mono tabular-nums text-sm sm:text-base font-bold truncate ${
+                              netB >= 0 ? 'text-slate-900' : 'text-red-700'
+                            }`}
+                          >
+                            {netB > 0 ? '+' : ''}
+                            {formatIDR(netB)}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                            vs {bucketA.label}: {netA > 0 ? '+' : ''}
+                            {formatCompactIDR(netA)}
+                          </div>
+                          <div
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono tabular-nums ${
+                              netDiff > 0
+                                ? 'text-emerald-700'
+                                : netDiff < 0
+                                  ? 'text-red-700'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {netDiff > 0 ? (
+                              <ArrowUpRight className="w-3 h-3" />
+                            ) : netDiff < 0 ? (
+                              <ArrowDownRight className="w-3 h-3" />
+                            ) : (
+                              <Minus className="w-3 h-3" />
+                            )}
+                            <span>{formatAmountDelta(netDiff)}</span>
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-1">
+                          <div className="text-[11px] font-medium text-slate-500">
+                            Rasio Keluar / Masuk
+                          </div>
+                          <div className="font-mono tabular-nums text-sm sm:text-base font-bold text-slate-900">
+                            {ratioB !== null ? `${ratioB.toFixed(1)}%` : '—'}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums truncate">
+                            vs {bucketA.label}:{' '}
+                            {ratioA !== null ? `${ratioA.toFixed(1)}%` : '—'}
+                          </div>
+                          <div
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold font-mono tabular-nums ${
+                              ratioDiff === null
+                                ? 'text-slate-500'
+                                : ratioDiff <= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            <span>
+                              {ratioDiff === null
+                                ? `${bucketB.expenseCount + bucketB.incomeCount} transaksi`
+                                : `${ratioDiff > 0 ? '+' : ''}${ratioDiff.toFixed(1)} poin`}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Category-level Comparison between Month A & Month B */}
+                  {categoryComparisonRows.length > 0 && (
+                    <div className="border border-slate-200 rounded-xl p-3 sm:p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs sm:text-sm font-semibold text-slate-900">
+                            Perubahan Pengeluaran per Kategori ({bucketA.label} →{' '}
+                            {bucketB.label})
+                          </h3>
+                          <p className="text-[11px] text-slate-500">
+                            Diurutkan dari perubahan nominal terbesar antar kedua bulan
+                          </p>
+                        </div>
+                        {categoryComparisonRows.length > 6 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShowAllComparisonCats((prev) => !prev)
+                            }
+                            className="text-xs font-semibold text-[#1E3A8A] hover:underline"
+                          >
+                            {showAllComparisonCats
+                              ? 'Tampilkan 6 Teratas'
+                              : `Lihat Semua (${categoryComparisonRows.length})`}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="divide-y divide-slate-100">
+                        {(showAllComparisonCats
+                          ? categoryComparisonRows
+                          : categoryComparisonRows.slice(0, 6)
+                        ).map((row) => {
+                          const maxCatVal = Math.max(
+                            1,
+                            row.amountA,
+                            row.amountB,
+                          );
+                          const pctA = (row.amountA / maxCatVal) * 100;
+                          const pctB = (row.amountB / maxCatVal) * 100;
+
+                          return (
+                            <div
+                              key={`cmp-cat-${row.category}`}
+                              className="py-2.5 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <CategoryIconBadge
+                                    category={row.category}
+                                    size="sm"
+                                  />
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {row.category}
+                                  </span>
+                                </div>
+
+                                <span
+                                  className={`font-mono tabular-nums font-semibold shrink-0 ${
+                                    row.diff < 0
+                                      ? 'text-emerald-700'
+                                      : row.diff > 0
+                                        ? 'text-red-700'
+                                        : 'text-slate-500'
+                                  }`}
+                                >
+                                  {row.diff === 0
+                                    ? 'Sama'
+                                    : `${formatAmountDelta(row.diff)} (${formatPctDelta(row.amountB, row.amountA)})`}
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-3 text-[11px] font-mono tabular-nums">
+                                <div className="flex items-center gap-2">
+                                  <span className="w-16 text-slate-500 shrink-0 truncate">
+                                    {bucketA.label}
+                                  </span>
+                                  <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
+                                    <div
+                                      className="h-full bg-slate-400 rounded-full transition-all"
+                                      style={{
+                                        width: `${row.amountA > 0 ? Math.max(3, pctA) : 0}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="text-slate-700 shrink-0">
+                                    {formatCompactIDR(row.amountA)}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <span className="w-16 text-slate-700 font-semibold shrink-0 truncate">
+                                    {bucketB.label}
+                                  </span>
+                                  <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full transition-all ${accentBarClass}`}
+                                      style={{
+                                        width: `${row.amountB > 0 ? Math.max(3, pctB) : 0}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="text-slate-900 font-semibold shrink-0">
+                                    {formatCompactIDR(row.amountB)}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {/* Desktop Month-over-Month Table */}
+              <div className="hidden sm:grid sm:grid-cols-12 gap-3 py-2 text-xs font-medium text-slate-500 border-b border-slate-200">
+                <div className="sm:col-span-3">Bulan</div>
+                <div className="sm:col-span-3 text-right">Pemasukan</div>
+                <div className="sm:col-span-3 text-right">Pengeluaran</div>
+                <div className="sm:col-span-2 text-right">Selisih Bersih</div>
+                <div className="sm:col-span-1 text-right">Rasio</div>
+              </div>
+
+              <div className="divide-y divide-slate-100">
+                {(showAllComparisonMonths
+                  ? monthOverMonthRows
+                  : monthOverMonthRows.slice(0, 6)
+                ).map((row) => {
+                  const hasPrev = Boolean(row.prevMonthKey);
+                  return (
+                    <div
+                      key={`mom-${row.monthKey}`}
+                      className="py-2.5 sm:py-3 hover:bg-slate-50/70 rounded-xl px-2 -mx-2 transition-colors"
+                    >
+                      {/* Mobile Compact Card */}
+                      <div className="sm:hidden space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-semibold text-slate-900">
+                              {row.label}
+                            </span>
+                            <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              {row.incomeCount + row.expenseCount}x
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`font-mono tabular-nums font-semibold ${
+                                row.net >= 0 ? 'text-slate-900' : 'text-red-700'
+                              }`}
+                            >
+                              {row.net > 0 ? '+' : ''}
+                              {formatIDR(row.net)}
+                            </span>
+                            {onSelectMonth && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectMonth(row.monthKey)}
+                                className="px-2 py-1 text-[10px] font-semibold text-[#1E3A8A] bg-blue-50 border border-blue-200 rounded-md"
+                              >
+                                Saring
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                          <span className="text-emerald-700">
+                            Masuk {formatCompactIDR(row.income)}
+                            {hasPrev && (
+                              <span
+                                className={`ml-1 ${
+                                  row.incomeDiff >= 0
+                                    ? 'text-emerald-700'
+                                    : 'text-red-700'
+                                }`}
+                              >
+                                ({formatPctDelta(row.income, row.prevIncome)})
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-red-700">
+                            Keluar {formatCompactIDR(row.expense)}
+                            {hasPrev && (
+                              <span
+                                className={`ml-1 ${
+                                  row.expenseDiff <= 0
+                                    ? 'text-emerald-700'
+                                    : 'text-red-700'
+                                }`}
+                              >
+                                ({formatPctDelta(row.expense, row.prevExpense)})
+                              </span>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Desktop Grid Row */}
+                      <div className="hidden sm:grid sm:grid-cols-12 sm:items-center gap-3 text-xs sm:text-sm">
+                        <div className="sm:col-span-3 flex items-center justify-between gap-2 min-w-0">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 truncate">
+                              {row.label}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              {row.expenseCount} keluar · {row.incomeCount} masuk
+                            </div>
+                          </div>
+                          {onSelectMonth && (
+                            <button
+                              type="button"
+                              onClick={() => onSelectMonth(row.monthKey)}
+                              className="px-2 py-1 text-[11px] font-medium text-[#1E3A8A] hover:bg-blue-50 border border-slate-200 rounded-lg transition-colors shrink-0"
+                            >
+                              Saring
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="sm:col-span-3 text-right font-mono tabular-nums">
+                          <div className="font-medium text-emerald-700">
+                            {formatIDR(row.income)}
+                          </div>
+                          {hasPrev && (
+                            <div
+                              className={`text-[11px] ${
+                                row.incomeDiff >= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {formatAmountDelta(row.incomeDiff)} (
+                              {formatPctDelta(row.income, row.prevIncome)})
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="sm:col-span-3 text-right font-mono tabular-nums">
+                          <div className="font-medium text-red-700">
+                            {formatIDR(row.expense)}
+                          </div>
+                          {hasPrev && (
+                            <div
+                              className={`text-[11px] ${
+                                row.expenseDiff <= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {formatAmountDelta(row.expenseDiff)} (
+                              {formatPctDelta(row.expense, row.prevExpense)})
+                            </div>
+                          )}
+                        </div>
+
+                        <div
+                          className={`sm:col-span-2 text-right font-mono tabular-nums font-semibold ${
+                            row.net >= 0 ? 'text-slate-900' : 'text-red-700'
+                          }`}
+                        >
+                          <div>
+                            {row.net > 0 ? '+' : ''}
+                            {formatIDR(row.net)}
+                          </div>
+                          {hasPrev && (
+                            <div
+                              className={`text-[11px] font-normal ${
+                                row.netDiff >= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {formatAmountDelta(row.netDiff)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="sm:col-span-1 text-right font-mono tabular-nums text-xs text-slate-600">
+                          {row.ratio !== null ? `${row.ratio.toFixed(0)}%` : '—'}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {monthOverMonthRows.length > 6 && (
+                <div className="pt-2 border-t border-slate-100 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShowAllComparisonMonths((prev) => !prev)
+                    }
+                    className="px-4 py-2 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+                  >
+                    {showAllComparisonMonths
+                      ? 'Tampilkan 6 Bulan Terbaru'
+                      : `Tampilkan Semua (${monthOverMonthRows.length} Bulan)`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Bottom: Daily Summary (Newest Date First) */}
+      {showSummary && (
       <section className={`lg:col-span-12 ${cardBgClass} border rounded-2xl p-4 sm:p-5 min-w-0`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200">
           <div>
@@ -864,6 +1697,7 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
           </>
         )}
       </section>
+      )}
     </div>
   );
 };

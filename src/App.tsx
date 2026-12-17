@@ -3,6 +3,8 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  BarChart3,
+  Bell,
   Calendar,
   CheckSquare,
   FileSpreadsheet,
@@ -23,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AiInputRule,
   BootstrapPayload,
   CategoryRule,
   DataLogEntry,
@@ -37,12 +40,15 @@ import {
   batchDeleteViaAppsScript,
   batchUpdateViaAppsScript,
   clearSheetCache,
+  deleteAiRuleInSheet,
   EXPENSE_SHEET_TITLE,
   fetchSpreadsheetRevision,
   INCOME_SHEET_TITLE,
   loadBootstrapData,
   loadHistoryChunk,
+  resetAiRulesInSheet,
   restoreFromLogEntry,
+  saveAiRuleInSheet,
   saveCategoryIconInSheet,
   saveCategoryInSheet,
   writeViaAppsScript,
@@ -80,14 +86,20 @@ import {
   saveAppearanceSettings,
   SURFACE_THEMES,
 } from './lib/appearance';
-import { formatIDR, getMonthBounds, getTodayISO } from './lib/formatters';
+import {
+  formatCompactIDR,
+  formatIDR,
+  formatMonthLabel,
+  getMonthBounds,
+  getTodayISO,
+} from './lib/formatters';
 import {
   EASE_OUT_EXPO,
   TRANSITION_VIEW,
 } from './lib/motionPresets';
 import { DashboardCharts } from './components/DashboardCharts';
 import { TransactionTable } from './components/TransactionTable';
-import { SettingsView } from './components/SettingsView';
+import { SettingsSubTab, SettingsView } from './components/SettingsView';
 import {
   CategoryLearnUpdate,
   TransactionDrawer,
@@ -106,11 +118,29 @@ import { WriteSetupModal } from './components/WriteSetupModal';
 import { LoginGate } from './components/LoginGate';
 import { BrandAvatar } from './components/ThemeSettingsModal';
 import { CategoryModal, CategoryModalState } from './components/CategoryModal';
+import { AiRuleModal, AiRuleModalState } from './components/AiRuleModal';
 import {
   CategoryIconKey,
   setCategoryIconOverride,
 } from './components/CategoryIcon';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import {
+  ExternalChangeBanner,
+  NotificationDrawer,
+} from './components/NotificationCenter';
+import {
+  getDeviceDisplayLabel,
+  getLastSeenLogSignature,
+  isBrowserNotifEnabled,
+  isMultiDeviceNotifEnabled,
+  saveLastSeenLogSignature,
+} from './lib/deviceIdentity';
+import {
+  buildExternalChangeNotifications,
+  buildLogEntrySignature,
+  ExternalChangeNotification,
+  triggerBrowserNotificationIfAllowed,
+} from './lib/changeNotifications';
 
 type NavView = 'dashboard' | 'pengeluaran' | 'pemasukan' | 'struktur';
 type AuthStatus = 'checking' | 'needs_setup' | 'locked' | 'authenticated';
@@ -175,6 +205,9 @@ export default function App() {
   const [pendingOps, setPendingOps] = useState<PendingSyncOp[]>([]);
 
   const [activeView, setActiveView] = useState<NavView>('dashboard');
+  const [dashboardSubTab, setDashboardSubTab] = useState<'summary' | 'trends'>(
+    'summary',
+  );
   const [filters, setFilters] = useState<FilterState>(INITIAL_FILTERS);
   const [mobileFilterExpanded, setMobileFilterExpanded] = useState(false);
 
@@ -210,8 +243,31 @@ export default function App() {
   const [isSettingsUnlocked, setIsSettingsUnlocked] = useState(false);
   const [categoryModal, setCategoryModal] =
     useState<CategoryModalState | null>(null);
+  const [aiRuleModal, setAiRuleModal] =
+    useState<AiRuleModalState | null>(null);
 
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  const [deviceLabel, setDeviceLabel] = useState<string>(() =>
+    getDeviceDisplayLabel(),
+  );
+  const [multiNotifEnabled, setMultiNotifEnabled] = useState<boolean>(() =>
+    isMultiDeviceNotifEnabled(),
+  );
+  const [browserNotifEnabled, setBrowserNotifEnabled] = useState<boolean>(() =>
+    isBrowserNotifEnabled(),
+  );
+  const [lastSeenLogSig, setLastSeenLogSig] = useState<string | null>(() =>
+    getLastSeenLogSignature(),
+  );
+  const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
+  const [requestedSettingsSubTab, setRequestedSettingsSubTab] =
+    useState<SettingsSubTab | null>(null);
+  const [externalBanner, setExternalBanner] = useState<{
+    id: number;
+    notification: ExternalChangeNotification;
+    extraCount: number;
+  } | null>(null);
 
   const syncGenRef = useRef(0);
   const pendingOpsRef = useRef<PendingSyncOp[]>([]);
@@ -232,6 +288,12 @@ export default function App() {
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const inFlightWritesRef = useRef(0);
   const hasSucceededWriteRef = useRef(false);
+  const lastLocalWriteAtRef = useRef(0);
+  const hasInitialNotificationBootRef = useRef(false);
+  const externalBannerTimerRef = useRef<number | null>(null);
+  const deviceLabelRef = useRef(deviceLabel);
+  const multiNotifEnabledRef = useRef(multiNotifEnabled);
+  const browserNotifEnabledRef = useRef(browserNotifEnabled);
 
   transactionsRef.current = transactions;
   bootstrapRef.current = bootstrap;
@@ -239,6 +301,9 @@ export default function App() {
   isLoadingInitialRef.current = isLoadingInitial;
   isRefreshingBackgroundRef.current = isRefreshingBackground;
   isSyncingHistoryRef.current = isSyncingHistory;
+  deviceLabelRef.current = deviceLabel;
+  multiNotifEnabledRef.current = multiNotifEnabled;
+  browserNotifEnabledRef.current = browserNotifEnabled;
 
   const updatePendingOps = useCallback(
     (updater: (prev: PendingSyncOp[]) => PendingSyncOp[]) => {
@@ -260,6 +325,38 @@ export default function App() {
     },
     [],
   );
+
+  const showExternalChangeBanner = useCallback(
+    (notification: ExternalChangeNotification, extraCount = 0) => {
+      if (externalBannerTimerRef.current !== null) {
+        window.clearTimeout(externalBannerTimerRef.current);
+        externalBannerTimerRef.current = null;
+      }
+      const bannerId = Date.now();
+      setExternalBanner({ id: bannerId, notification, extraCount });
+      externalBannerTimerRef.current = window.setTimeout(() => {
+        setExternalBanner((prev) => (prev?.id === bannerId ? null : prev));
+        externalBannerTimerRef.current = null;
+      }, 7500);
+    },
+    [],
+  );
+
+  const parsedNotifications = useMemo(
+    () =>
+      buildExternalChangeNotifications(
+        bootstrap?.logEntries || [],
+        deviceLabel,
+        lastSeenLogSig,
+      ),
+    [bootstrap?.logEntries, deviceLabel, lastSeenLogSig],
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(() => {
+    if (!parsedNotifications.latestAnySignature) return;
+    saveLastSeenLogSignature(parsedNotifications.latestAnySignature);
+    setLastSeenLogSig(parsedNotifications.latestAnySignature);
+  }, [parsedNotifications.latestAnySignature]);
 
   const startBackgroundHistoryLoad = useCallback(
     (initialOffset: number, generation: number) => {
@@ -322,10 +419,12 @@ export default function App() {
       const shouldRunSilent = Boolean(opts?.silent || bootstrapRef.current);
       const prevSnapshotCount =
         bootstrapRef.current?.totalTransactionsCount ?? null;
-      const prevTopLogStamp =
-        bootstrapRef.current?.logEntries?.[0]?.timestamp ?? '';
-      const prevTopLogSummary =
-        bootstrapRef.current?.logEntries?.[0]?.summary ?? '';
+      const prevTopLogEntry = bootstrapRef.current?.logEntries?.[0] ?? null;
+      const prevTopLogSig = prevTopLogEntry
+        ? buildLogEntrySignature(prevTopLogEntry)
+        : null;
+      const prevTopLogStamp = prevTopLogEntry?.timestamp ?? '';
+      const prevTopLogSummary = prevTopLogEntry?.summary ?? '';
 
       if (shouldRunSilent) {
         setIsRefreshingBackground(true);
@@ -390,22 +489,60 @@ export default function App() {
         setIsLoadingInitial(false);
         setIsRefreshingBackground(false);
 
+        const currentSavedSig = getLastSeenLogSignature();
+        const logEval = buildExternalChangeNotifications(
+          data.logEntries || [],
+          deviceLabelRef.current,
+          currentSavedSig,
+          prevTopLogSig,
+        );
+        const withinLocalGrace =
+          Date.now() - lastLocalWriteAtRef.current < 20_000;
+
+        if (currentSavedSig === null && logEval.latestAnySignature) {
+          saveLastSeenLogSignature(logEval.latestAnySignature);
+          setLastSeenLogSig(logEval.latestAnySignature);
+        }
+
         if (opts?.notifyOnExternalUpdate && prevSnapshotCount !== null) {
-          const newCount = data.totalTransactionsCount;
-          const newTopLogStamp = data.logEntries?.[0]?.timestamp ?? '';
-          const newTopLogSummary = data.logEntries?.[0]?.summary ?? '';
-          const hasChanged =
-            newCount !== prevSnapshotCount ||
-            newTopLogStamp !== prevTopLogStamp ||
-            newTopLogSummary !== prevTopLogSummary;
-          if (hasChanged) {
-            if (newCount > prevSnapshotCount) {
-              const diff = newCount - prevSnapshotCount;
-              showToast(
-                `${diff} transaksi baru diselaraskan dari Google Sheets.`,
+          const arrived = logEval.newlyArrived.filter(
+            (item) => !(withinLocalGrace && item.actorKind === 'web'),
+          );
+          if (arrived.length > 0) {
+            if (multiNotifEnabledRef.current) {
+              showExternalChangeBanner(arrived[0], arrived.length - 1);
+            }
+            if (browserNotifEnabledRef.current) {
+              triggerBrowserNotificationIfAllowed(arrived[0]);
+            }
+          } else {
+            const newCount = data.totalTransactionsCount;
+            const newTopLogStamp = data.logEntries?.[0]?.timestamp ?? '';
+            const newTopLogSummary = data.logEntries?.[0]?.summary ?? '';
+            const hasChanged =
+              newCount !== prevSnapshotCount ||
+              newTopLogStamp !== prevTopLogStamp ||
+              newTopLogSummary !== prevTopLogSummary;
+            if (hasChanged && !withinLocalGrace && multiNotifEnabledRef.current) {
+              if (newCount > prevSnapshotCount) {
+                const diff = newCount - prevSnapshotCount;
+                showToast(
+                  `${diff} transaksi baru diselaraskan dari Google Sheets.`,
+                );
+              } else {
+                showToast('Data terbaru diselaraskan dari Google Sheets.');
+              }
+            }
+          }
+        } else if (!hasInitialNotificationBootRef.current) {
+          hasInitialNotificationBootRef.current = true;
+          if (currentSavedSig !== null && logEval.unreadCount > 0) {
+            const firstUnread = logEval.items.find((item) => item.unread);
+            if (firstUnread && multiNotifEnabledRef.current) {
+              showExternalChangeBanner(
+                firstUnread,
+                Math.max(0, logEval.unreadCount - 1),
               );
-            } else {
-              showToast('Data terbaru diselaraskan dari Google Sheets.');
             }
           }
         }
@@ -455,7 +592,13 @@ export default function App() {
         }
       }
     },
-    [appsScriptUrl, showToast, startBackgroundHistoryLoad, updatePendingOps],
+    [
+      appsScriptUrl,
+      showExternalChangeBanner,
+      showToast,
+      startBackgroundHistoryLoad,
+      updatePendingOps,
+    ],
   );
 
   const checkForExternalUpdates = useCallback(
@@ -534,6 +677,8 @@ export default function App() {
       reconciledKeysRef.current = [];
       succeededDeletesSinceReconcileRef.current = [];
       hasSucceededWriteRef.current = false;
+      lastLocalWriteAtRef.current = 0;
+      hasInitialNotificationBootRef.current = false;
       lastKnownRevisionRef.current = null;
       revisionSupportedRef.current = null;
       autoCheckInFlightRef.current = false;
@@ -547,9 +692,12 @@ export default function App() {
       setIsLoadingInitial(false);
       setIsRefreshingBackground(false);
       setDrawerOpen(false);
+      setNotifDrawerOpen(false);
+      setExternalBanner(null);
       setEditingRecord(null);
       setPendingMutation(null);
       setCategoryModal(null);
+      setAiRuleModal(null);
       setDeferredDrafts(null);
       setIsSelectionMode(false);
       setSelectedIds(new Set());
@@ -739,6 +887,7 @@ export default function App() {
             await task();
             if (authStatusRef.current !== 'authenticated') return;
             hasSucceededWriteRef.current = true;
+            lastLocalWriteAtRef.current = Date.now();
             onSucceeded();
           } catch (err: unknown) {
             if (authStatusRef.current !== 'authenticated') return;
@@ -1324,6 +1473,7 @@ export default function App() {
           iconKey: payload.iconKey,
         });
         if (iconSync.syncedToServer) {
+          lastLocalWriteAtRef.current = Date.now();
           void fetchSheetData(true, undefined, { silent: true });
         }
       }
@@ -1345,6 +1495,7 @@ export default function App() {
       ...payload,
       sheetTitle,
     });
+    lastLocalWriteAtRef.current = Date.now();
 
     setCategoryIconOverride(payload.name, payload.iconKey, payload.oldName);
 
@@ -1432,6 +1583,99 @@ export default function App() {
     void fetchSheetData(true, undefined, { silent: true });
   };
 
+  const handleSaveAiRule = async (payload: {
+    mode: 'add' | 'update';
+    rowIndex?: number;
+    oldTitle?: string;
+    title: string;
+    instruction: string;
+    enabled: boolean;
+  }) => {
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+
+    const sheetTitle = bootstrapRef.current?.aiRuleTabTitle || 'ATURAN_AI';
+    await saveAiRuleInSheet(appsScriptUrl, {
+      ...payload,
+      sheetTitle,
+    });
+    lastLocalWriteAtRef.current = Date.now();
+    setAiRuleModal(null);
+    showToast(
+      payload.mode === 'add'
+        ? `Aturan AI "${payload.title}" berhasil ditambahkan.`
+        : `Aturan AI "${payload.title}" berhasil diperbarui.`,
+    );
+    void fetchSheetData(true, undefined, { silent: true });
+  };
+
+  const handleToggleAiRule = async (rule: AiInputRule, enabled: boolean) => {
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+
+    const sheetTitle = bootstrapRef.current?.aiRuleTabTitle || 'ATURAN_AI';
+    await saveAiRuleInSheet(appsScriptUrl, {
+      mode: 'update',
+      sheetTitle,
+      rowIndex: rule.rowIndex,
+      oldTitle: rule.title,
+      title: rule.title,
+      instruction: rule.instruction,
+      enabled,
+    });
+    lastLocalWriteAtRef.current = Date.now();
+    showToast(
+      `Aturan "${rule.title}" ${enabled ? 'diaktifkan' : 'dinonaktifkan'}.`,
+    );
+    void fetchSheetData(true, undefined, { silent: true });
+  };
+
+  const handleDeleteAiRule = async (rule: AiInputRule) => {
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+
+    const sheetTitle = bootstrapRef.current?.aiRuleTabTitle || 'ATURAN_AI';
+    await deleteAiRuleInSheet(appsScriptUrl, {
+      sheetTitle,
+      rowIndex: rule.rowIndex,
+      title: rule.title,
+    });
+    lastLocalWriteAtRef.current = Date.now();
+    showToast(`Aturan AI "${rule.title}" berhasil dihapus.`);
+    void fetchSheetData(true, undefined, { silent: true });
+  };
+
+  const handleResetAiRules = async () => {
+    if (!canWriteDirectly) {
+      setWriteSetupError(null);
+      setWriteSetupOpen(true);
+      throw new Error(
+        'URL Apps Script belum dikonfigurasi. Atur terlebih dahulu melalui Setup Apps Script.',
+      );
+    }
+
+    const sheetTitle = bootstrapRef.current?.aiRuleTabTitle || 'ATURAN_AI';
+    const res = await resetAiRulesInSheet(appsScriptUrl, sheetTitle);
+    lastLocalWriteAtRef.current = Date.now();
+    showToast(`${res.count} aturan AI bawaan berhasil dikembalikan.`);
+    void fetchSheetData(true, undefined, { silent: true });
+  };
+
   const handleRestoreFromLog = async (entry: DataLogEntry) => {
     if (!canWriteDirectly) {
       setWriteSetupError(null);
@@ -1447,6 +1691,7 @@ export default function App() {
       previousData: entry.previousData,
       newData: entry.newData,
     });
+    lastLocalWriteAtRef.current = Date.now();
     showToast(res.message);
     await fetchSheetData(true, undefined, { silent: true });
   };
@@ -1634,6 +1879,62 @@ export default function App() {
     };
   }, [useOverallForSummary, liveOverallSummary, filteredTransactions]);
 
+  const kpiMonthComparison = useMemo(() => {
+    if (
+      activeView !== 'dashboard' ||
+      (filters.period !== 'this-month' && filters.period !== 'last-month') ||
+      filters.type !== 'all' ||
+      filters.category !== 'all' ||
+      filters.search.trim() !== '' ||
+      !liveOverallSummary?.monthly?.length
+    ) {
+      return null;
+    }
+
+    const prevOffset = filters.period === 'this-month' ? -1 : -2;
+    const prevMonthKey = getMonthBounds(prevOffset).start.slice(0, 7);
+    const prevMonth = liveOverallSummary.monthly.find(
+      (item) => item.monthKey === prevMonthKey,
+    );
+    if (!prevMonth) return null;
+
+    const prevLabel = formatMonthLabel(prevMonthKey);
+    const incomePct =
+      prevMonth.income > 0
+        ? ((summaryMetrics.totalIncome - prevMonth.income) / prevMonth.income) * 100
+        : null;
+    const expensePct =
+      prevMonth.expense > 0
+        ? ((summaryMetrics.totalExpense - prevMonth.expense) / prevMonth.expense) * 100
+        : null;
+    const prevNet = prevMonth.income - prevMonth.expense;
+    const netDiff = summaryMetrics.netBalance - prevNet;
+    const prevRatio =
+      prevMonth.income > 0
+        ? Math.min(999, (prevMonth.expense / prevMonth.income) * 100)
+        : null;
+    const ratioDiff =
+      prevRatio !== null && summaryMetrics.totalIncome > 0
+        ? summaryMetrics.expenseRatio - prevRatio
+        : null;
+
+    return {
+      prevLabel,
+      incomePct,
+      expensePct,
+      netDiff,
+      ratioDiff,
+    };
+  }, [
+    activeView,
+    filters.period,
+    filters.type,
+    filters.category,
+    filters.search,
+    liveOverallSummary,
+    summaryMetrics,
+  ]);
+
   const filterResetKey = `${activeView}|${filters.period}|${filters.customStart}|${filters.customEnd}|${filters.type}|${filters.category}|${filters.search}`;
 
   const handleToggleSort = (field: 'date' | 'amount' | 'category') => {
@@ -1793,6 +2094,7 @@ export default function App() {
           sheetTitle,
           records: recordsToDelete,
         });
+        lastLocalWriteAtRef.current = Date.now();
         const deletedIdSet = new Set(recordsToDelete.map((r) => r.id));
         setTransactions((prev) => prev.filter((r) => !deletedIdSet.has(r.id)));
         setBatchModalMode(null);
@@ -1860,6 +2162,7 @@ export default function App() {
           sheetTitle,
           items,
         });
+        lastLocalWriteAtRef.current = Date.now();
 
         const updatedMap = new Map<string, BatchUpdateItemPayload['updated']>();
         for (const item of items) {
@@ -2224,73 +2527,97 @@ export default function App() {
         {/* Main Content Area */}
         <div className="relative z-10 flex-1 min-w-0 flex flex-col pb-24 lg:pb-10">
           {/* Tampilan 1: Compact Mobile Top Bar + Classic Desktop Top Bar */}
-          <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-13 lg:h-16 flex items-center justify-between gap-3 sticky top-0 z-30">
-            <div className="min-w-0 flex items-center gap-2.5">
-              <div className="lg:hidden">
-                <BrandAvatar
-                  brandIcon={appearance.brandIcon}
-                  accentBgClass={accent.swatchClass}
-                  sizeClass="w-8 h-8"
-                />
+          <header className="bg-white/95 backdrop-blur-md border-b border-slate-200 pt-safe pl-safe pr-safe sticky top-0 z-30">
+            <div className="px-4 sm:px-6 lg:px-8 h-13 lg:h-16 flex items-center justify-between gap-3">
+              <div className="min-w-0 flex items-center gap-2.5">
+                <div className="lg:hidden">
+                  <BrandAvatar
+                    brandIcon={appearance.brandIcon}
+                    accentBgClass={accent.swatchClass}
+                    sizeClass="w-8 h-8"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-base lg:text-lg font-bold text-slate-900 truncate">
+                    {activeView === 'dashboard'
+                      ? appearance.appName
+                      : pageTitleMap[activeView]}
+                  </h1>
+                  {bootstrap && (
+                    <p className="text-xs text-slate-500 truncate hidden lg:block">
+                      {bootstrap.spreadsheetTitle} · {totalRowsInSheet} transaksi tercatat
+                    </p>
+                  )}
+                </div>
               </div>
-              <div className="min-w-0">
-                <h1 className="text-base lg:text-lg font-bold text-slate-900 truncate">
-                  {activeView === 'dashboard'
-                    ? appearance.appName
-                    : pageTitleMap[activeView]}
-                </h1>
+
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <PWAInstallButton className="lg:hidden" />
+
                 {bootstrap && (
-                  <p className="text-xs text-slate-500 truncate hidden lg:block">
-                    {bootstrap.spreadsheetTitle} · {totalRowsInSheet} transaksi tercatat
-                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setNotifDrawerOpen(true)}
+                    aria-label={
+                      multiNotifEnabled && parsedNotifications.unreadCount > 0
+                        ? `Notifikasi perubahan (${parsedNotifications.unreadCount} belum dibaca)`
+                        : 'Notifikasi aktivitas perangkat lain'
+                    }
+                    className="relative min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors shrink-0"
+                  >
+                    <Bell className="w-4 h-4" />
+                    {multiNotifEnabled && parsedNotifications.unreadCount > 0 && (
+                      <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shadow-sm tabular-nums">
+                        {parsedNotifications.unreadCount > 99
+                          ? '99+'
+                          : parsedNotifications.unreadCount}
+                      </span>
+                    )}
+                  </button>
                 )}
-              </div>
-            </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <PWAInstallButton className="lg:hidden" />
-
-              <button
-                type="button"
-                onClick={() =>
-                  void fetchSheetData(true, undefined, {
-                    silent: Boolean(bootstrap),
-                  })
-                }
-                disabled={isLoadingInitial || isRefreshingBackground}
-                aria-label="Muat ulang data spreadsheet"
-                className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
-              >
-                <RefreshCw
-                  className={`w-4 h-4 ${
-                    isLoadingInitial || isRefreshingBackground ? 'animate-spin' : ''
-                  }`}
-                />
-                <span className="hidden sm:inline">Muat Ulang</span>
-              </button>
-
-              {loginEnabled && (
                 <button
                   type="button"
-                  onClick={() => void handleLogout()}
-                  aria-label="Kunci dan keluar sesi"
-                  className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                  onClick={() =>
+                    void fetchSheetData(true, undefined, {
+                      silent: Boolean(bootstrap),
+                    })
+                  }
+                  disabled={isLoadingInitial || isRefreshingBackground}
+                  aria-label="Muat ulang data spreadsheet"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[40px] min-w-[40px] sm:px-3.5 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors disabled:opacity-50 whitespace-nowrap"
                 >
-                  <LogOut className="w-4 h-4" />
+                  <RefreshCw
+                    className={`w-4 h-4 ${
+                      isLoadingInitial || isRefreshingBackground ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span className="hidden sm:inline">Muat Ulang</span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                onMouseEnter={() => warmAiBackend(appsScriptUrl)}
-                onFocus={() => warmAiBackend(appsScriptUrl)}
-                onClick={() => setDrawerOpen(true)}
-                disabled={!bootstrap}
-                className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}
-              >
-                <Plus className="w-4 h-4" />
-                <span>Catat Transaksi</span>
-              </button>
+                {loginEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    aria-label="Kunci dan keluar sesi"
+                    className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onMouseEnter={() => warmAiBackend(appsScriptUrl)}
+                  onFocus={() => warmAiBackend(appsScriptUrl)}
+                  onClick={() => setDrawerOpen(true)}
+                  disabled={!bootstrap}
+                  className={`hidden lg:inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-semibold rounded-xl transition-colors disabled:opacity-50 whitespace-nowrap ${accent.primaryBtnClass}`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Catat Transaksi</span>
+                </button>
+              </div>
             </div>
           </header>
 
@@ -2397,10 +2724,119 @@ export default function App() {
                   onEditCategory={(rule) =>
                     setCategoryModal({ mode: 'edit', rule })
                   }
+                  onAddAiRule={() =>
+                    setAiRuleModal({ mode: 'add', rule: null })
+                  }
+                  onEditAiRule={(rule) =>
+                    setAiRuleModal({ mode: 'edit', rule })
+                  }
+                  onToggleAiRule={handleToggleAiRule}
+                  onDeleteAiRule={handleDeleteAiRule}
+                  onResetAiRules={handleResetAiRules}
                   onRestoreLog={handleRestoreFromLog}
+                  requestedSubTab={requestedSettingsSubTab}
+                  onRequestedSubTabHandled={() =>
+                    setRequestedSettingsSubTab(null)
+                  }
+                  multiNotifEnabled={multiNotifEnabled}
+                  browserNotifEnabled={browserNotifEnabled}
+                  onDevicePrefsChanged={(prefs) => {
+                    setDeviceLabel(prefs.deviceLabel);
+                    setMultiNotifEnabled(prefs.multiNotifEnabled);
+                    setBrowserNotifEnabled(prefs.browserNotifEnabled);
+                  }}
                 />
               ) : (
                 <>
+                  {activeView === 'dashboard' && (
+                    <div className="flex items-center justify-between gap-2">
+                      <div
+                        role="tablist"
+                        aria-label="Sub-halaman Ringkasan Dashboard"
+                        className="inline-flex w-full sm:w-auto items-center gap-1 p-1 bg-slate-200/75 border border-slate-200/80 rounded-xl"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={dashboardSubTab === 'summary'}
+                          onClick={() => setDashboardSubTab('summary')}
+                          className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs sm:text-sm font-semibold rounded-lg transition-all whitespace-nowrap ${
+                            dashboardSubTab === 'summary'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <LayoutDashboard className="w-3.5 h-3.5" />
+                          <span>Ringkasan</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={dashboardSubTab === 'trends'}
+                          onClick={() => setDashboardSubTab('trends')}
+                          className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs sm:text-sm font-semibold rounded-lg transition-all whitespace-nowrap ${
+                            dashboardSubTab === 'trends'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <BarChart3 className="w-3.5 h-3.5" />
+                          <span>Tren &amp; Perbandingan</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeView === 'dashboard' && dashboardSubTab === 'trends' ? (
+                    <DashboardCharts
+                      sectionMode="trends"
+                      transactions={filteredTransactions}
+                      allTransactions={transactions}
+                      overallSummary={liveOverallSummary}
+                      useOverallSummary={useOverallForSummary}
+                      isLoading={isLoadingInitial}
+                      selectedCategory={filters.category}
+                      accentBarClass={accent.barClass}
+                      cardBgClass={activeCardClass}
+                      onSelectCategory={(category) => {
+                        setFilters((prev) => ({
+                          ...prev,
+                          type: prev.category === category ? 'all' : 'pengeluaran',
+                          category: prev.category === category ? 'all' : category,
+                        }));
+                      }}
+                      onSelectMonth={(monthKey) => {
+                        const thisMonthKey = getMonthBounds(0).start.slice(0, 7);
+                        const lastMonthKey = getMonthBounds(-1).start.slice(0, 7);
+                        if (monthKey === thisMonthKey) {
+                          setFilters((prev) => ({
+                            ...prev,
+                            period: 'this-month',
+                            customStart: '',
+                            customEnd: '',
+                          }));
+                        } else if (monthKey === lastMonthKey) {
+                          setFilters((prev) => ({
+                            ...prev,
+                            period: 'last-month',
+                            customStart: '',
+                            customEnd: '',
+                          }));
+                        } else if (/^\d{4}-\d{2}$/.test(monthKey)) {
+                          const [y, m] = monthKey.split('-').map(Number);
+                          const lastDay = new Date(y, m, 0).getDate();
+                          setFilters((prev) => ({
+                            ...prev,
+                            period: 'custom',
+                            customStart: `${monthKey}-01`,
+                            customEnd: `${monthKey}-${String(lastDay).padStart(2, '0')}`,
+                          }));
+                        }
+                        setDashboardSubTab('summary');
+                      }}
+                    />
+                  ) : (
+                  <>
                   {/* Search & Filter Panel (Zero horizontal overflow on 360px phones) */}
                   <section className={`${activeCardClass} border rounded-2xl p-3.5 sm:p-4 space-y-2.5 sm:space-y-3`}>
                     <div className="flex flex-col sm:flex-row sm:items-center gap-2">
@@ -2640,6 +3076,20 @@ export default function App() {
                             <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
                               {summaryMetrics.incomeCount} transaksi masuk
                             </div>
+                            {kpiMonthComparison?.incomePct !== null &&
+                              kpiMonthComparison && (
+                                <div
+                                  className={`text-[10px] sm:text-[11px] font-medium mt-0.5 tabular-nums ${
+                                    kpiMonthComparison.incomePct >= 0
+                                      ? 'text-emerald-600'
+                                      : 'text-amber-600'
+                                  }`}
+                                >
+                                  {kpiMonthComparison.incomePct >= 0 ? '▲ +' : '▼ '}
+                                  {kpiMonthComparison.incomePct.toFixed(1)}% vs{' '}
+                                  {kpiMonthComparison.prevLabel}
+                                </div>
+                              )}
                           </>
                         )}
                       </div>
@@ -2661,6 +3111,20 @@ export default function App() {
                             <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
                               {summaryMetrics.expenseCount} transaksi keluar
                             </div>
+                            {kpiMonthComparison?.expensePct !== null &&
+                              kpiMonthComparison && (
+                                <div
+                                  className={`text-[10px] sm:text-[11px] font-medium mt-0.5 tabular-nums ${
+                                    kpiMonthComparison.expensePct <= 0
+                                      ? 'text-emerald-600'
+                                      : 'text-red-600'
+                                  }`}
+                                >
+                                  {kpiMonthComparison.expensePct <= 0 ? '▼ ' : '▲ +'}
+                                  {kpiMonthComparison.expensePct.toFixed(1)}% vs{' '}
+                                  {kpiMonthComparison.prevLabel}
+                                </div>
+                              )}
                           </>
                         )}
                       </div>
@@ -2690,6 +3154,19 @@ export default function App() {
                                 ? 'Surplus kas bersih'
                                 : 'Defisit kas bersih'}
                             </div>
+                            {kpiMonthComparison && (
+                              <div
+                                className={`text-[10px] sm:text-[11px] font-medium mt-0.5 tabular-nums ${
+                                  kpiMonthComparison.netDiff >= 0
+                                    ? 'text-emerald-600'
+                                    : 'text-red-600'
+                                }`}
+                              >
+                                {kpiMonthComparison.netDiff >= 0 ? '▲ +' : '▼ -'}
+                                {formatCompactIDR(Math.abs(kpiMonthComparison.netDiff))}{' '}
+                                vs {kpiMonthComparison.prevLabel}
+                              </div>
+                            )}
                           </>
                         )}
                       </div>
@@ -2713,16 +3190,32 @@ export default function App() {
                             <div className="text-[11px] sm:text-xs text-slate-500 mt-1 font-mono tabular-nums">
                               {summaryMetrics.totalCount} total catatan
                             </div>
+                            {kpiMonthComparison?.ratioDiff !== null &&
+                              kpiMonthComparison && (
+                                <div
+                                  className={`text-[10px] sm:text-[11px] font-medium mt-0.5 tabular-nums ${
+                                    kpiMonthComparison.ratioDiff <= 0
+                                      ? 'text-emerald-600'
+                                      : 'text-red-600'
+                                  }`}
+                                >
+                                  {kpiMonthComparison.ratioDiff <= 0 ? '▼ ' : '▲ +'}
+                                  {kpiMonthComparison.ratioDiff.toFixed(1)} poin vs{' '}
+                                  {kpiMonthComparison.prevLabel}
+                                </div>
+                              )}
                           </>
                         )}
                       </div>
                     </section>
                   )}
 
-                  {/* Charts on Dashboard view */}
+                  {/* Charts on Dashboard view (Ringkasan sub-tab) */}
                   {activeView === 'dashboard' && appearance.showCharts && (
                     <DashboardCharts
+                      sectionMode="summary"
                       transactions={filteredTransactions}
+                      allTransactions={transactions}
                       overallSummary={liveOverallSummary}
                       useOverallSummary={useOverallForSummary}
                       isLoading={isLoadingInitial}
@@ -2769,6 +3262,8 @@ export default function App() {
                     }
                     hasActiveFilters={hasActiveFilters}
                   />
+                  </>
+                  )}
                 </>
               );
 
@@ -2946,6 +3441,7 @@ export default function App() {
           isOpen={drawerOpen}
           defaultType={defaultDrawerType}
           categories={bootstrap.categories}
+          aiRules={bootstrap.aiRules?.rules}
           appsScriptUrl={appsScriptUrl}
           isSaving={isSavingBatch}
           onClose={() => setDrawerOpen(false)}
@@ -3008,6 +3504,40 @@ export default function App() {
         existingRules={bootstrap?.categories.rules || []}
         onClose={() => setCategoryModal(null)}
         onSubmit={handleSaveCategory}
+      />
+
+      <AiRuleModal
+        state={aiRuleModal}
+        existingRules={bootstrap?.aiRules?.rules || []}
+        onClose={() => setAiRuleModal(null)}
+        onSubmit={handleSaveAiRule}
+      />
+
+      <NotificationDrawer
+        isOpen={notifDrawerOpen}
+        notifications={parsedNotifications.items}
+        unreadCount={parsedNotifications.unreadCount}
+        currentDeviceLabel={deviceLabel}
+        multiNotifEnabled={multiNotifEnabled}
+        accentPrimaryBtnClass={accent.primaryBtnClass}
+        onClose={() => setNotifDrawerOpen(false)}
+        onMarkAllRead={handleMarkAllNotificationsRead}
+        onOpenDeviceSettings={() => {
+          setRequestedSettingsSubTab('notifikasi');
+          handleSelectView('struktur');
+        }}
+      />
+
+      <ExternalChangeBanner
+        banner={externalBanner}
+        onDismiss={() => {
+          if (externalBannerTimerRef.current !== null) {
+            window.clearTimeout(externalBannerTimerRef.current);
+            externalBannerTimerRef.current = null;
+          }
+          setExternalBanner(null);
+        }}
+        onOpenHistory={() => setNotifDrawerOpen(true)}
       />
 
       {/* Toast Notification */}

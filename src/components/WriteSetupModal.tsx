@@ -180,7 +180,11 @@ export default {
                 Tambahkan properti berikut di{' '}
                 <strong>Project Settings &rarr; Script Properties</strong> di
                 Apps Script: <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">GEMINI_API_KEY</code>{' '}
-                (untuk fitur AI), opsional{' '}
+                (untuk AI Gemini), opsional{' '}
+                <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">GROQ_API_KEY</code>{' '}
+                (cadangan AI gratis tanpa kartu kredit dari{' '}
+                <span className="font-mono text-xs">console.groq.com</span>),
+                opsional{' '}
                 <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">ACCESS_PASSWORD</code>{' '}
                 (sandi masuk), dan opsional{' '}
                 <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">TARGET_SPREADSHEET_ID</code>{' '}

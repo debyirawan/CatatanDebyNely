@@ -72,14 +72,28 @@ export interface DataLogEntry {
   statusSource: string;
 }
 
+export interface AiInputRule {
+  title: string; // Kolom A: judul aturan
+  instruction: string; // Kolom B: isi aturan / panduan AI
+  enabled: boolean; // Kolom C: AKTIF / NONAKTIF
+  rowIndex?: number; // 1-based row index in ATURAN_AI sheet
+}
+
+export interface AiRuleCatalog {
+  rules: AiInputRule[];
+}
+
 export interface BootstrapPayload {
   spreadsheetTitle: string;
   spreadsheetId: string;
   expenseTabTitle: string;
   incomeTabTitle: string;
   categoryTabTitle: string;
+  aiRuleTabTitle?: string;
   logTabTitle: string;
   categories: CategoryCatalog;
+  aiRules?: AiRuleCatalog;
+  aiRulesSupported?: boolean;
   overallSummary: OverallSummary;
   initialTransactions: TransactionRecord[];
   logEntries: DataLogEntry[];

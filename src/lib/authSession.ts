@@ -769,3 +769,405 @@ export async function updateSettingsLockModeInAppsScript(
   };
 }
 
+export interface AiProviderSettings {
+  supported: boolean;
+  geminiEnabled: boolean;
+  groqEnabled: boolean;
+  geminiConfigured: boolean;
+  groqConfigured: boolean;
+  geminiKeyCount: number;
+  groqKeyCount: number;
+  geminiKeyHint?: string;
+  groqKeyHint?: string;
+}
+
+export async function fetchAiProviderSettings(
+  appsScriptUrl: string,
+): Promise<AiProviderSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    geminiEnabled?: boolean;
+    groqEnabled?: boolean;
+    geminiConfigured?: boolean;
+    groqConfigured?: boolean;
+    geminiKeyCount?: number;
+    groqKeyCount?: number;
+    geminiKeyHint?: string;
+    groqKeyHint?: string;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'getAiProviderSettings',
+    token: getInMemorySessionToken(),
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      geminiEnabled: res.geminiEnabled !== false,
+      groqEnabled: res.groqEnabled !== false,
+      geminiConfigured: Boolean(res.geminiConfigured),
+      groqConfigured: Boolean(res.groqConfigured),
+      geminiKeyCount: Number(res.geminiKeyCount) || 0,
+      groqKeyCount: Number(res.groqKeyCount) || 0,
+      geminiKeyHint: String(res.geminiKeyHint || ''),
+      groqKeyHint: String(res.groqKeyHint || ''),
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    return {
+      supported: false,
+      geminiEnabled: true,
+      groqEnabled: true,
+      geminiConfigured: false,
+      groqConfigured: false,
+      geminiKeyCount: 0,
+      groqKeyCount: 0,
+      geminiKeyHint: '',
+      groqKeyHint: '',
+    };
+  }
+
+  throw new Error(rawErr || 'Gagal memuat pengaturan mesin AI.');
+}
+
+export async function updateAiProviderSettings(
+  params: {
+    geminiEnabled: boolean;
+    groqEnabled: boolean;
+  },
+  appsScriptUrl: string,
+): Promise<AiProviderSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    geminiEnabled?: boolean;
+    groqEnabled?: boolean;
+    geminiConfigured?: boolean;
+    groqConfigured?: boolean;
+    geminiKeyCount?: number;
+    groqKeyCount?: number;
+    geminiKeyHint?: string;
+    groqKeyHint?: string;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'updateAiProviderSettings',
+    token: getInMemorySessionToken(),
+    geminiEnabled: params.geminiEnabled,
+    groqEnabled: params.groqEnabled,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      geminiEnabled: res.geminiEnabled !== false,
+      groqEnabled: res.groqEnabled !== false,
+      geminiConfigured: Boolean(res.geminiConfigured),
+      groqConfigured: Boolean(res.groqConfigured),
+      geminiKeyCount: Number(res.geminiKeyCount) || 0,
+      groqKeyCount: Number(res.groqKeyCount) || 0,
+      geminiKeyHint: String(res.geminiKeyHint || ''),
+      groqKeyHint: String(res.groqKeyHint || ''),
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    throw new Error(
+      'Pengaturan ON/OFF Gemini & Groq memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu "Setup Apps Script" lalu Deploy New Version.',
+    );
+  }
+  throw new Error(rawErr || 'Gagal menyimpan pengaturan mesin AI.');
+}
+
+export async function updateAiApiKeys(
+  params: {
+    geminiApiKey?: string;
+    clearGeminiKey?: boolean;
+    groqApiKey?: string;
+    clearGroqKey?: boolean;
+  },
+  appsScriptUrl: string,
+): Promise<AiProviderSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    geminiEnabled?: boolean;
+    groqEnabled?: boolean;
+    geminiConfigured?: boolean;
+    groqConfigured?: boolean;
+    geminiKeyCount?: number;
+    groqKeyCount?: number;
+    geminiKeyHint?: string;
+    groqKeyHint?: string;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'updateAiApiKeys',
+    token: getInMemorySessionToken(),
+    ...params,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      geminiEnabled: res.geminiEnabled !== false,
+      groqEnabled: res.groqEnabled !== false,
+      geminiConfigured: Boolean(res.geminiConfigured),
+      groqConfigured: Boolean(res.groqConfigured),
+      geminiKeyCount: Number(res.geminiKeyCount) || 0,
+      groqKeyCount: Number(res.groqKeyCount) || 0,
+      geminiKeyHint: String(res.geminiKeyHint || ''),
+      groqKeyHint: String(res.groqKeyHint || ''),
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    throw new Error(
+      'Pengaturan ganti API Key memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu "Setup Apps Script" lalu Deploy New Version.',
+    );
+  }
+  throw new Error(rawErr || 'Gagal menyimpan API Key AI.');
+}
+
+export interface NotificationSettings {
+  supported: boolean;
+  telegramWebNotifEnabled: boolean;
+  telegramConfigured: boolean;
+  telegramChatCount: number;
+}
+
+export async function fetchNotificationSettings(
+  appsScriptUrl: string,
+): Promise<NotificationSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    telegramWebNotifEnabled?: boolean;
+    telegramConfigured?: boolean;
+    telegramChatCount?: number;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'getNotificationSettings',
+    token: getInMemorySessionToken(),
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      telegramWebNotifEnabled: res.telegramWebNotifEnabled !== false,
+      telegramConfigured: Boolean(res.telegramConfigured),
+      telegramChatCount: Number(res.telegramChatCount) || 0,
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    return {
+      supported: false,
+      telegramWebNotifEnabled: true,
+      telegramConfigured: false,
+      telegramChatCount: 0,
+    };
+  }
+
+  throw new Error(rawErr || 'Gagal memuat pengaturan notifikasi.');
+}
+
+export async function updateNotificationSettings(
+  params: {
+    telegramWebNotifEnabled: boolean;
+  },
+  appsScriptUrl: string,
+): Promise<NotificationSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    telegramWebNotifEnabled?: boolean;
+    telegramConfigured?: boolean;
+    telegramChatCount?: number;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'updateNotificationSettings',
+    token: getInMemorySessionToken(),
+    telegramWebNotifEnabled: params.telegramWebNotifEnabled,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      telegramWebNotifEnabled: res.telegramWebNotifEnabled !== false,
+      telegramConfigured: Boolean(res.telegramConfigured),
+      telegramChatCount: Number(res.telegramChatCount) || 0,
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    throw new Error(
+      'Pengaturan ON/OFF notifikasi Telegram memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu "Setup Apps Script" lalu Deploy New Version.',
+    );
+  }
+  throw new Error(rawErr || 'Gagal menyimpan pengaturan notifikasi.');
+}
+
+export interface TelegramSettings {
+  supported: boolean;
+  telegramConfigured: boolean;
+  telegramTokenHint: string;
+  telegramAllowedChatIds: string;
+  telegramChatCount: number;
+  telegramWebNotifEnabled: boolean;
+  telegramPollingActive: boolean;
+  telegramWebhookConfigured: boolean;
+  botUsername?: string;
+}
+
+export async function fetchTelegramSettings(
+  appsScriptUrl: string,
+): Promise<TelegramSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    telegramConfigured?: boolean;
+    telegramTokenHint?: string;
+    telegramAllowedChatIds?: string;
+    telegramChatCount?: number;
+    telegramWebNotifEnabled?: boolean;
+    telegramPollingActive?: boolean;
+    telegramWebhookConfigured?: boolean;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'getTelegramSettings',
+    token: getInMemorySessionToken(),
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      telegramConfigured: Boolean(res.telegramConfigured),
+      telegramTokenHint: String(res.telegramTokenHint || ''),
+      telegramAllowedChatIds: String(res.telegramAllowedChatIds || ''),
+      telegramChatCount: Number(res.telegramChatCount) || 0,
+      telegramWebNotifEnabled: res.telegramWebNotifEnabled !== false,
+      telegramPollingActive: Boolean(res.telegramPollingActive),
+      telegramWebhookConfigured: Boolean(res.telegramWebhookConfigured),
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    return {
+      supported: false,
+      telegramConfigured: false,
+      telegramTokenHint: '',
+      telegramAllowedChatIds: '',
+      telegramChatCount: 0,
+      telegramWebNotifEnabled: true,
+      telegramPollingActive: false,
+      telegramWebhookConfigured: false,
+    };
+  }
+
+  throw new Error(rawErr || 'Gagal memuat pengaturan Bot Telegram.');
+}
+
+export async function updateTelegramSettings(
+  params: {
+    telegramBotToken?: string;
+    clearTelegramBotToken?: boolean;
+    telegramAllowedChatIds?: string;
+  },
+  appsScriptUrl: string,
+): Promise<TelegramSettings> {
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    telegramConfigured?: boolean;
+    telegramTokenHint?: string;
+    telegramAllowedChatIds?: string;
+    telegramChatCount?: number;
+    telegramWebNotifEnabled?: boolean;
+    telegramPollingActive?: boolean;
+    telegramWebhookConfigured?: boolean;
+    botUsername?: string;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'updateTelegramSettings',
+    token: getInMemorySessionToken(),
+    ...params,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok === true) {
+    return {
+      supported: true,
+      telegramConfigured: Boolean(res.telegramConfigured),
+      telegramTokenHint: String(res.telegramTokenHint || ''),
+      telegramAllowedChatIds: String(res.telegramAllowedChatIds || ''),
+      telegramChatCount: Number(res.telegramChatCount) || 0,
+      telegramWebNotifEnabled: res.telegramWebNotifEnabled !== false,
+      telegramPollingActive: Boolean(res.telegramPollingActive),
+      telegramWebhookConfigured: Boolean(res.telegramWebhookConfigured),
+      botUsername: res.botUsername ? String(res.botUsername) : undefined,
+    };
+  }
+
+  const rawErr = String(res.error || '');
+  if (isLegacyAppsScriptError(rawErr)) {
+    throw new Error(
+      'Pengaturan Token & Chat ID Bot Telegram memerlukan kode Apps Script terbaru. Salin kode terbaru dari menu "Setup Apps Script" lalu Deploy New Version.',
+    );
+  }
+  throw new Error(rawErr || 'Gagal menyimpan pengaturan Bot Telegram.');
+}

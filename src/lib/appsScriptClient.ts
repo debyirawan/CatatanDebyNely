@@ -3,6 +3,7 @@ import {
   DEFAULT_APPS_SCRIPT_URL,
   isValidAppsScriptUrl,
 } from './appsScriptTemplate';
+import { getDeviceDisplayLabel } from './deviceIdentity';
 
 export interface AppsScriptResponse {
   ok?: boolean;
@@ -62,6 +63,11 @@ export async function postToAppsScript<T extends AppsScriptResponse>(
     );
   }
 
+  const enrichedPayload =
+    payload && payload.deviceLabel === undefined
+      ? { ...payload, deviceLabel: getDeviceDisplayLabel() }
+      : payload;
+
   let res: Response;
   try {
     res = await fetch(targetUrl, {
@@ -70,7 +76,7 @@ export async function postToAppsScript<T extends AppsScriptResponse>(
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(enrichedPayload),
       redirect: 'follow',
       signal: options?.signal,
     });

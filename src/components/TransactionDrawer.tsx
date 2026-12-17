@@ -8,9 +8,11 @@ import {
 } from 'motion/react';
 import {
   AlertTriangle,
+  Camera,
   Check,
   Copy,
   Loader2,
+  Mic,
   Pencil,
   Plus,
   Send,
@@ -20,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AiInputRule,
   CategoryCatalog,
   CategoryRule,
   DraftTransaction,
@@ -31,7 +34,10 @@ import { EASE_OUT_EXPO, SPRING_SHEET } from '../lib/motionPresets';
 import {
   clearLastUsedAiApi,
   getLastUsedAiApi,
+  parseAudioTransactionsWithAI,
+  parseReceiptImageWithAI,
   parseTransactionsWithAI,
+  prepareReceiptImagePayload,
   warmAiBackend,
 } from '../lib/aiParser';
 import { CategoryIconBadge } from './CategoryIcon';
@@ -45,6 +51,7 @@ interface TransactionDrawerProps {
   isOpen: boolean;
   defaultType: TransactionType;
   categories: CategoryCatalog;
+  aiRules?: AiInputRule[];
   appsScriptUrl?: string;
   isSaving: boolean;
   onClose: () => void;
@@ -221,9 +228,9 @@ function suggestCategoryKeywordFromCorrection(
   );
   const targetGuide = targetRule?.guide || '';
 
-  // 1. Prioritaskan deteksi nama/sapaan penerima (mis. "bak ida", "bapak wawan", "bu siti")
+  // 1. Prioritaskan deteksi nama/sapaan penerima (mis. "bak ida", "cak heri", "bapak wawan", "bu siti")
   const honorificMatch = rawText.match(
-    /(?:^|\s)((?:bapak|pak|ibu|bu|mbak|bak|mas|abang|bang|om|tante|kak|adek|adik|dek|ustadz|ustad|haji|hj)\s+[a-z][a-z'.-]{1,24}(?:\s+[a-z][a-z'.-]{1,24})?)/i,
+    /(?:^|\s)((?:bapak|pak|pakde|pakdhe|ibu|bu|bude|budhe|mbak|bak|mas|abang|bang|cak|ning|kang|neng|teteh|teh|om|tante|kak|adek|adik|dek|mbah|eyang|koh|cik|ustadz|ustad|haji|hj)\s+[a-z][a-z'.-]{1,24}(?:\s+[a-z][a-z'.-]{1,24})?)/i,
   );
   if (honorificMatch && honorificMatch[1]) {
     const candidatePerson = honorificMatch[1].trim();
@@ -294,6 +301,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   isOpen,
   defaultType,
   categories,
+  aiRules,
   appsScriptUrl,
   isSaving,
   onClose,
@@ -301,6 +309,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
 }) => {
   const [drafts, setDrafts] = useState<DraftTransaction[]>([]);
   const [aiInput, setAiInput] = useState('');
+  const [isAiInputFocused, setIsAiInputFocused] = useState(false);
   const [lastSentAiText, setLastSentAiText] = useState('');
   const [isParsingAI, setIsParsingAI] = useState(false);
   const [aiElapsedSec, setAiElapsedSec] = useState(0);
@@ -319,31 +328,90 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       enabled: boolean;
     }>
   >([]);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<'speech' | 'recorder' | null>(null);
+  const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
+  const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const receiptFileInputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLFormElement | null>(null);
+  const speechRecRef = useRef<{ stop: () => void; abort: () => void } | null>(
+    null,
+  );
+  const speechTranscriptRef = useRef<string>('');
+  const speechCancelOnStopRef = useRef<boolean>(false);
+  const speechApiBlockedRef = useRef<boolean>(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioCancelOnStopRef = useRef<boolean>(false);
 
   const dragControls = useDragControls();
   const dragY = useMotionValue(0);
+
+  const cleanupVoiceSession = (cancelSubmit = true) => {
+    if (speechRecRef.current) {
+      speechCancelOnStopRef.current = cancelSubmit;
+      try {
+        speechRecRef.current.abort();
+      } catch {
+        // ignore
+      }
+      speechRecRef.current = null;
+    }
+    if (mediaRecorderRef.current) {
+      audioCancelOnStopRef.current = cancelSubmit;
+      try {
+        if (mediaRecorderRef.current.state !== 'inactive') {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      mediaRecorderRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current = null;
+    }
+    audioChunksRef.current = [];
+    speechTranscriptRef.current = '';
+    setIsRecordingVoice(false);
+    setVoiceMode(null);
+    setVoiceElapsedSec(0);
+  };
 
   useEffect(() => {
     dragY.set(0);
     if (isOpen) {
       setDrafts([createDraftRow(defaultType, categories)]);
       setAiInput('');
+      setIsAiInputFocused(false);
       setLastSentAiText('');
       setAiNotice(null);
       setAiError(null);
       setFormError(null);
       setConfirmAction(null);
+      setReceiptPreviewUrl(null);
+      cleanupVoiceSession(true);
       clearLastUsedAiApi();
       warmAiBackend(appsScriptUrl);
     } else {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      cleanupVoiceSession(true);
       setIsParsingAI(false);
       setAiElapsedSec(0);
+      setIsAiInputFocused(false);
       setLastSentAiText('');
+      setReceiptPreviewUrl(null);
       clearLastUsedAiApi();
       setConfirmAction(null);
       setLearnItems([]);
@@ -354,6 +422,22 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     return () => {
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.abort();
+        } catch {
+          // ignore
+        }
+      }
+      if (mediaStreamRef.current) {
+        for (const track of mediaStreamRef.current.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }
     };
   }, []);
 
@@ -368,6 +452,18 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [isParsingAI]);
+
+  useEffect(() => {
+    if (!isRecordingVoice) {
+      setVoiceElapsedSec(0);
+      return;
+    }
+    setVoiceElapsedSec(0);
+    const intervalId = window.setInterval(() => {
+      setVoiceElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isRecordingVoice]);
 
   useEffect(() => {
     const el = aiTextareaRef.current;
@@ -553,29 +649,46 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
     }
   };
 
-  const handleParseWithAI = async () => {
+  const appendAiDrafts = (
+    parsed: ParsedAITransaction[],
+    sourceText: string,
+  ) => {
+    const fallbackModel = getLastUsedAiApi();
+    const newDrafts: DraftTransaction[] = parsed.map((item, idx) => ({
+      tempId: `ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      type: item.type,
+      date: item.date,
+      category: item.type === 'pengeluaran' ? item.category : '',
+      amount: String(item.amount),
+      description: item.description,
+      aiNote: buildInteractiveAiReason(item, sourceText, categories.rules),
+      aiModel: item.aiModel || fallbackModel || undefined,
+      aiOriginalCategory:
+        item.type === 'pengeluaran' ? item.category : undefined,
+      aiSourceText: sourceText,
+    }));
+
+    setDrafts((prev) => {
+      const hasOnlyEmptyStarter = prev.length === 1 && isRowEmpty(prev[0]);
+      return hasOnlyEmptyStarter ? newDrafts : [...prev, ...newDrafts];
+    });
+  };
+
+  const handleParseWithAI = async (overrideText?: string) => {
     if (isParsingAI || isSaving) return;
-    const trimmed = aiInput.trim();
+    const rawSource = overrideText !== undefined ? overrideText : aiInput;
+    const trimmed = rawSource.trim();
     if (!trimmed) {
-      setAiError('Ketik catatan transaksi terlebih dahulu sebelum dikirim.');
+      setAiError('Ketik catatan transaksi terlebih dahulu sebelum menekan Enter.');
       return;
     }
 
     const commandNormalized = trimmed.replace(/[.!?\s]+$/g, '').toLowerCase();
-    if (commandNormalized === 'simpan' || commandNormalized === 'simpan data') {
-      setAiInput('');
-      setAiNotice(null);
-      setAiError(null);
-      const validationMsg = validateAndOpenSaveConfirm();
-      if (validationMsg) {
-        setAiError(validationMsg);
-      }
-      return;
-    }
     if (commandNormalized === 'batal' || commandNormalized === 'batalkan') {
       setAiInput('');
       setAiNotice(null);
       setAiError(null);
+      aiTextareaRef.current?.blur();
       handleRequestDismiss();
       return;
     }
@@ -586,6 +699,8 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
 
     setLastSentAiText(trimmed);
     setAiInput('');
+    setIsAiInputFocused(false);
+    aiTextareaRef.current?.blur();
     setIsParsingAI(true);
     setAiNotice(null);
     setAiError(null);
@@ -595,32 +710,14 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       const parsed = await parseTransactionsWithAI({
         text: trimmed,
         categoryRules: categories.rules,
+        aiRules,
         referenceDate: getTodayISO(),
         appsScriptUrl,
         signal: controller.signal,
       });
 
       if (controller.signal.aborted) return;
-
-      const fallbackModel = getLastUsedAiApi();
-      const newDrafts: DraftTransaction[] = parsed.map((item, idx) => ({
-        tempId: `ai-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-        type: item.type,
-        date: item.date,
-        category: item.type === 'pengeluaran' ? item.category : '',
-        amount: String(item.amount),
-        description: item.description,
-        aiNote: buildInteractiveAiReason(item, trimmed, categories.rules),
-        aiModel: item.aiModel || fallbackModel || undefined,
-        aiOriginalCategory:
-          item.type === 'pengeluaran' ? item.category : undefined,
-        aiSourceText: trimmed,
-      }));
-
-      setDrafts((prev) => {
-        const hasOnlyEmptyStarter = prev.length === 1 && isRowEmpty(prev[0]);
-        return hasOnlyEmptyStarter ? newDrafts : [...prev, ...newDrafts];
-      });
+      appendAiDrafts(parsed, trimmed);
     } catch (err: unknown) {
       if (
         controller.signal.aborted ||
@@ -639,6 +736,387 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         abortControllerRef.current = null;
         setIsParsingAI(false);
       }
+    }
+  };
+
+  const handleProcessReceiptFile = async (file: File) => {
+    if (isParsingAI || isSaving) return;
+    if (!file || (!file.type.startsWith('image/') && !/\.(jpg|jpeg|png|webp|heic|heif)$/i.test(file.name))) {
+      setAiError('Pilih berkas gambar/foto struk yang valid (JPG, PNG, WebP).');
+      return;
+    }
+
+    cleanupVoiceSession(true);
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const captionNote = aiInput.trim();
+    setIsParsingAI(true);
+    setAiNotice(null);
+    setAiError(null);
+    setFormError(null);
+
+    try {
+      const prepared = await prepareReceiptImagePayload(file);
+      if (controller.signal.aborted) return;
+      setReceiptPreviewUrl(prepared.previewDataUrl);
+
+      const res = await parseReceiptImageWithAI({
+        imageBase64: prepared.base64,
+        imageMimeType: prepared.mimeType,
+        caption: captionNote,
+        categoryRules: categories.rules,
+        aiRules,
+        referenceDate: getTodayISO(),
+        appsScriptUrl,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+      const summarySource = res.transcript || captionNote || 'Foto Struk';
+      if (res.transcript) {
+        setLastSentAiText(res.transcript);
+        setAiNotice(`Struk terbaca: ${res.transcript}`);
+      } else {
+        setAiNotice(
+          `Berhasil mengekstrak ${res.transactions.length} transaksi dari foto struk.`,
+        );
+      }
+      if (captionNote) {
+        setAiInput('');
+      }
+      appendAiDrafts(res.transactions, summarySource);
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal membaca foto struk dengan AI.',
+      );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setIsParsingAI(false);
+        setReceiptPreviewUrl(null);
+      }
+    }
+  };
+
+  const handleProcessAudioBlob = async (blob: Blob, mimeType: string) => {
+    if (!blob || blob.size < 256) {
+      setAiError('Rekaman suara terlalu singkat atau tidak terdengar.');
+      return;
+    }
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const captionNote = aiInput.trim();
+    setIsParsingAI(true);
+    setAiNotice(null);
+    setAiError(null);
+    setFormError(null);
+
+    try {
+      const base64Audio = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          resolve(dataUrl.split(',')[1] || '');
+        };
+        reader.onerror = () => reject(new Error('Gagal membaca rekaman audio.'));
+        reader.readAsDataURL(blob);
+      });
+
+      if (controller.signal.aborted) return;
+
+      const res = await parseAudioTransactionsWithAI({
+        audioBase64: base64Audio,
+        audioMimeType: mimeType || blob.type || 'audio/webm',
+        caption: captionNote,
+        categoryRules: categories.rules,
+        aiRules,
+        referenceDate: getTodayISO(),
+        appsScriptUrl,
+        signal: controller.signal,
+      });
+
+      if (controller.signal.aborted) return;
+      const sourceText = res.transcript || captionNote || 'Input Suara';
+      if (res.transcript) {
+        setLastSentAiText(res.transcript);
+        setAiNotice(`Suara terdengar: "${res.transcript}"`);
+      }
+      setAiInput('');
+      appendAiDrafts(res.transactions, sourceText);
+    } catch (err: unknown) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Gagal memproses input suara melalui AI.',
+      );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setIsParsingAI(false);
+      }
+    }
+  };
+
+  const startMediaRecorderVoice = async () => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setAiError(
+        'Browser atau perangkat ini belum mendukung perekaman suara mikrofon.',
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      let chosenMime = '';
+      for (const mt of preferredTypes) {
+        if (
+          typeof MediaRecorder.isTypeSupported === 'function' &&
+          MediaRecorder.isTypeSupported(mt)
+        ) {
+          chosenMime = mt;
+          break;
+        }
+      }
+
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+      audioCancelOnStopRef.current = false;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const shouldCancel = audioCancelOnStopRef.current;
+        const mime = recorder.mimeType || chosenMime || 'audio/webm';
+        const chunks = [...audioChunksRef.current];
+        audioChunksRef.current = [];
+        if (mediaStreamRef.current) {
+          for (const track of mediaStreamRef.current.getTracks()) {
+            try {
+              track.stop();
+            } catch {
+              // ignore
+            }
+          }
+          mediaStreamRef.current = null;
+        }
+        mediaRecorderRef.current = null;
+        setIsRecordingVoice(false);
+        setVoiceMode(null);
+
+        if (!shouldCancel && chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mime });
+          void handleProcessAudioBlob(blob, mime);
+        }
+      };
+
+      recorder.start(250);
+      setVoiceMode('recorder');
+      setIsRecordingVoice(true);
+      setAiError(null);
+      setAiNotice(null);
+    } catch (err: unknown) {
+      cleanupVoiceSession(true);
+      const msg = err instanceof Error ? err.message : '';
+      if (/denied|notallowed|permission/i.test(msg)) {
+        setAiError(
+          'Izin mikrofon ditolak. Aktifkan izin mikrofon di pengaturan browser/HP lalu coba lagi.',
+        );
+      } else {
+        setAiError(
+          msg || 'Tidak dapat mengakses mikrofon pada perangkat ini.',
+        );
+      }
+    }
+  };
+
+  const handleToggleVoiceInput = () => {
+    if (isParsingAI || isSaving) return;
+
+    if (isRecordingVoice) {
+      if (voiceMode === 'speech' && speechRecRef.current) {
+        speechCancelOnStopRef.current = false;
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          cleanupVoiceSession(true);
+        }
+        return;
+      }
+      if (voiceMode === 'recorder' && mediaRecorderRef.current) {
+        audioCancelOnStopRef.current = false;
+        try {
+          if (mediaRecorderRef.current.state !== 'inactive') {
+            mediaRecorderRef.current.stop();
+          }
+        } catch {
+          cleanupVoiceSession(true);
+        }
+        return;
+      }
+      cleanupVoiceSession(true);
+      return;
+    }
+
+    setAiError(null);
+    setAiNotice(null);
+
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((e: {
+          results: ArrayLike<{
+            isFinal: boolean;
+            0: { transcript: string };
+          }>;
+        }) => void) | null;
+        onerror: ((e: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        continuous: boolean;
+        onresult: ((e: {
+          results: ArrayLike<{
+            isFinal: boolean;
+            0: { transcript: string };
+          }>;
+        }) => void) | null;
+        onerror: ((e: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+    };
+
+    const SpeechRecCtor =
+      !speechApiBlockedRef.current
+        ? win.SpeechRecognition || win.webkitSpeechRecognition
+        : undefined;
+
+    if (!SpeechRecCtor) {
+      void startMediaRecorderVoice();
+      return;
+    }
+
+    try {
+      const rec = new SpeechRecCtor();
+      rec.lang = 'id-ID';
+      rec.interimResults = true;
+      rec.continuous = true;
+      const basePrefix = aiInput.trim();
+      speechTranscriptRef.current = '';
+      speechCancelOnStopRef.current = false;
+
+      rec.onresult = (event) => {
+        let fullSpoken = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const segment = event.results[i]?.[0]?.transcript || '';
+          fullSpoken += (fullSpoken && segment ? ' ' : '') + segment.trim();
+        }
+        const combined = [basePrefix, fullSpoken.trim()]
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+        speechTranscriptRef.current = combined;
+        setAiInput(combined);
+      };
+
+      rec.onerror = (event) => {
+        const errCode = String(event?.error || '').toLowerCase();
+        if (errCode === 'aborted') return;
+        speechRecRef.current = null;
+        setIsRecordingVoice(false);
+        setVoiceMode(null);
+
+        if (
+          errCode === 'service-not-allowed' ||
+          errCode === 'network' ||
+          errCode === 'audio-capture' ||
+          errCode === 'language-not-supported'
+        ) {
+          speechApiBlockedRef.current = true;
+          void startMediaRecorderVoice();
+          return;
+        }
+        if (errCode === 'not-allowed') {
+          setAiError(
+            'Izin mikrofon ditolak. Aktifkan izin mikrofon di browser lalu coba lagi.',
+          );
+          return;
+        }
+        if (errCode === 'no-speech') {
+          setAiNotice('Suara belum terdeteksi. Ketuk ikon mikrofon untuk mengulangi.');
+          return;
+        }
+        setAiError(`Gagal menangkap suara (${errCode || 'error'}).`);
+      };
+
+      rec.onend = () => {
+        const wasCancelled = speechCancelOnStopRef.current;
+        const finalSpoken = speechTranscriptRef.current.trim();
+        speechRecRef.current = null;
+        setIsRecordingVoice(false);
+        setVoiceMode(null);
+        if (!wasCancelled && finalSpoken) {
+          void handleParseWithAI(finalSpoken);
+        }
+      };
+
+      speechRecRef.current = rec;
+      rec.start();
+      setVoiceMode('speech');
+      setIsRecordingVoice(true);
+    } catch {
+      speechApiBlockedRef.current = true;
+      void startMediaRecorderVoice();
     }
   };
 
@@ -721,7 +1199,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
             style={{ y: dragY }}
             onDragEnd={(_event, info) => {
               const panelHeight = panelRef.current?.offsetHeight || 480;
-              const threshold = panelHeight * 0.9;
+              const threshold = panelHeight * 0.6;
               const currentOffset = Math.max(dragY.get(), info.offset.y);
               if (currentOffset >= threshold) {
                 if (hasUnsavedInput) {
@@ -735,9 +1213,9 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
               }
             }}
             onSubmit={handleRequestSaveConfirm}
-            className="bg-white w-full sm:max-w-[440px] h-[70dvh] sm:h-full rounded-t-3xl sm:rounded-none flex flex-col border-t sm:border-t-0 sm:border-l border-slate-200 shadow-2xl overflow-hidden"
+            className="bg-white w-full sm:max-w-[440px] h-[70dvh] sm:h-full sm:pt-safe rounded-t-3xl sm:rounded-none flex flex-col border-t sm:border-t-0 sm:border-l border-slate-200 shadow-2xl overflow-hidden"
           >
-            {/* Interactive Drag Handle + Top Header (Swipe down >= 90% to dismiss) */}
+            {/* Interactive Drag Handle + Top Header (Swipe down >= 60% to dismiss) */}
             <div
               onPointerDown={(e) => {
                 if (!isSaving && !confirmAction) {
@@ -764,7 +1242,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                   </p>
                 </div>
                 <span className="text-[10px] text-slate-400 font-medium shrink-0">
-                  Geser turun 90% untuk tutup
+                  Geser turun 60% untuk tutup
                 </span>
               </div>
             </div>
@@ -993,13 +1471,27 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
               )}
             </div>
 
-            {/* Compact Bottom Input Teks Cerdas (No Batal button — Swipe down 90% to close) */}
+            {/* Compact Bottom Input Teks, Struk & Suara AI */}
             <section className="shrink-0 border-t border-slate-200 bg-slate-50 px-3 sm:px-4 pt-2 pb-2.5 pb-safe space-y-1.5">
+              <input
+                ref={receiptFileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) {
+                    void handleProcessReceiptFile(file);
+                  }
+                }}
+              />
+
               <div className="flex items-center justify-between gap-2 min-h-[34px]">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <Sparkles className="w-3.5 h-3.5 text-[#1E3A8A] bk-accent-text shrink-0" />
                   <h3 className="text-[11px] font-semibold text-slate-800 truncate">
-                    Input Teks Cerdas (Gemini AI)
+                    Input AI (Teks · Struk · Suara)
                   </h3>
                   {isParsingAI && (
                     <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1E3A8A] bk-accent-text shrink-0">
@@ -1012,7 +1504,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {!isParsingAI && lastSentAiText && (
+                  {!isParsingAI && !isRecordingVoice && lastSentAiText && (
                     <button
                       type="button"
                       onClick={handleEditLastSentText}
@@ -1023,22 +1515,78 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
                   )}
-                  <button
-                    type="submit"
-                    disabled={isSaving || drafts.length === 0}
-                    aria-label={`Simpan (${drafts.length})`}
-                    title={`Simpan (${drafts.length})`}
-                    className="inline-flex items-center justify-center gap-1 px-3 h-8 min-h-[34px] text-xs font-semibold text-white bg-[#1E3A8A] bk-accent-btn hover:bg-blue-900 rounded-lg transition-colors disabled:opacity-50"
-                  >
-                    {isSaving ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
+                  {!isAiInputFocused &&
+                    aiInput.trim().length === 0 &&
+                    !isParsingAI &&
+                    !isRecordingVoice && (
+                      <button
+                        type="submit"
+                        disabled={isSaving || drafts.length === 0}
+                        aria-label={`Simpan (${drafts.length})`}
+                        title={`Simpan (${drafts.length})`}
+                        className="inline-flex items-center justify-center gap-1 px-3 h-8 min-h-[34px] text-xs font-semibold text-white bg-[#1E3A8A] bk-accent-btn hover:bg-blue-900 rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        {isSaving ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        <span>Simpan ({drafts.length})</span>
+                      </button>
                     )}
-                    <span>Simpan ({drafts.length})</span>
-                  </button>
                 </div>
               </div>
+
+              {receiptPreviewUrl && isParsingAI && (
+                <div className="flex items-center gap-2.5 rounded-lg border border-blue-200 bg-blue-50/80 px-2.5 py-1.5 text-[11px] text-[#1E3A8A]">
+                  <img
+                    src={receiptPreviewUrl}
+                    alt="Pratinjau foto struk"
+                    className="w-9 h-9 rounded-md object-cover border border-blue-200 shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold truncate">
+                      Membaca foto struk / nota...
+                    </div>
+                    <div className="text-[10px] opacity-80 truncate">
+                      Mendeteksi toko, tanggal, dan nominal total
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {isRecordingVoice && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-800">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-2 h-2 rounded-full bg-red-600 animate-ping shrink-0" />
+                    <span className="font-semibold truncate">
+                      {voiceMode === 'speech'
+                        ? 'Mendengarkan suara...'
+                        : 'Merekam suara...'}
+                    </span>
+                    <span className="font-mono tabular-nums text-[10px] text-red-700 shrink-0">
+                      {Math.floor(voiceElapsedSec / 60)}:
+                      {String(voiceElapsedSec % 60).padStart(2, '0')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => cleanupVoiceSession(true)}
+                      className="px-2 py-1 text-[10px] font-medium text-red-700 hover:bg-red-100 rounded-md transition-colors"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleVoiceInput}
+                      className="px-2.5 py-1 text-[10px] font-semibold bg-red-600 hover:bg-red-700 text-white rounded-md transition-colors"
+                    >
+                      Selesai & Proses
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {aiNotice && !aiError && (
                 <div
@@ -1059,42 +1607,90 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
               )}
 
               <div className="flex items-end gap-1.5">
+                <button
+                  type="button"
+                  disabled={isParsingAI || isSaving}
+                  onClick={() => receiptFileInputRef.current?.click()}
+                  aria-label="Scan foto struk atau nota"
+                  title="Scan foto struk / nota (kamera atau galeri)"
+                  className="w-9 h-9 min-h-[38px] min-w-[38px] rounded-xl border border-slate-300 bg-white hover:bg-slate-100 hover:border-slate-400 text-slate-700 flex items-center justify-center transition-colors shrink-0 disabled:opacity-45"
+                >
+                  <Camera className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isParsingAI || isSaving}
+                  onClick={handleToggleVoiceInput}
+                  aria-label={
+                    isRecordingVoice
+                      ? 'Selesai rekam suara'
+                      : 'Input transaksi dengan suara'
+                  }
+                  title={
+                    isRecordingVoice
+                      ? 'Ketuk untuk selesai & proses suara'
+                      : 'Input suara (mikrofon)'
+                  }
+                  className={`w-9 h-9 min-h-[38px] min-w-[38px] rounded-xl border flex items-center justify-center transition-colors shrink-0 disabled:opacity-45 ${
+                    isRecordingVoice
+                      ? 'bg-red-600 border-red-600 text-white hover:bg-red-700 animate-pulse'
+                      : 'border-slate-300 bg-white hover:bg-slate-100 hover:border-slate-400 text-slate-700'
+                  }`}
+                >
+                  {isRecordingVoice ? (
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </button>
+
                 <textarea
                   ref={aiTextareaRef}
                   rows={1}
+                  enterKeyHint="send"
                   value={aiInput}
-                  onFocus={() => warmAiBackend(appsScriptUrl)}
+                  onFocus={() => {
+                    setIsAiInputFocused(true);
+                    warmAiBackend(appsScriptUrl);
+                  }}
+                  onBlur={() => setIsAiInputFocused(false)}
                   onChange={(e) => setAiInput(e.target.value)}
+                  onPaste={(e) => {
+                    const files = e.clipboardData?.files;
+                    if (files && files.length > 0) {
+                      const imgFile = Array.from(files).find((f) =>
+                        f.type.startsWith('image/'),
+                      );
+                      if (imgFile) {
+                        e.preventDefault();
+                        void handleProcessReceiptFile(imgFile);
+                      }
+                    }
+                  }}
                   onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    if (
+                      e.key === 'Enter' &&
+                      !e.shiftKey &&
+                      !e.nativeEvent.isComposing
+                    ) {
                       e.preventDefault();
                       void handleParseWithAI();
                     }
                   }}
-                  placeholder='Ketik catatan transaksi... ("simpan" untuk langsung simpan)'
-                  className="flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-1.5 min-h-[36px] max-h-[84px] text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none resize-none leading-snug"
+                  placeholder="Ketik, scan struk 📷, atau bicara 🎙️ (Enter kirim)..."
+                  className="flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[38px] max-h-[84px] text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none resize-none leading-snug"
                 />
 
-                {isParsingAI ? (
+                {isParsingAI && (
                   <button
                     type="button"
                     onClick={handleStopAI}
                     aria-label="Hentikan analisis AI"
                     title="Hentikan analisis"
-                    className="w-9 h-9 min-h-[36px] min-w-[36px] rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center transition-colors shrink-0 shadow-xs"
+                    className="w-9 h-9 min-h-[38px] min-w-[38px] rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center transition-colors shrink-0 shadow-xs"
                   >
                     <Square className="w-3.5 h-3.5 fill-current" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleParseWithAI()}
-                    disabled={!aiInput.trim()}
-                    aria-label="Kirim teks ke Gemini AI"
-                    title="Kirim ke Gemini AI"
-                    className="w-9 h-9 min-h-[36px] min-w-[36px] rounded-full bg-[#1E3A8A] bk-accent-btn hover:bg-blue-900 text-white flex items-center justify-center transition-colors disabled:opacity-45 shrink-0 shadow-xs"
-                  >
-                    <Send className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>

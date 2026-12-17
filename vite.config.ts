@@ -5,6 +5,44 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const pwaManifest = {
+  id: '/',
+  name: 'BukuKas Sheets — Catatan Keuangan',
+  short_name: 'BukuKas',
+  description:
+    'Dashboard keuangan Google Sheets untuk memantau arus kas serta input masal, input teks AI, edit, dan hapus data pengeluaran dan pemasukan.',
+  start_url: '/',
+  scope: '/',
+  display: 'standalone' as const,
+  orientation: 'portrait' as const,
+  theme_color: '#1E3A8A',
+  background_color: '#F8FAFC',
+  icons: [
+    {
+      src: '/pwa-192x192.png',
+      sizes: '192x192',
+      type: 'image/png',
+    },
+    {
+      src: '/pwa-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+    },
+    {
+      src: '/pwa-maskable-512x512.png',
+      sizes: '512x512',
+      type: 'image/png',
+      purpose: 'maskable',
+    },
+    {
+      src: '/icon.svg',
+      sizes: 'any',
+      type: 'image/svg+xml',
+      purpose: 'any',
+    },
+  ],
+};
+
 export default defineConfig(() => {
   return {
     plugins: [
@@ -21,44 +59,9 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
         ],
-        manifest: {
-          id: '/',
-          name: 'BukuKas Sheets — Catatan Keuangan',
-          short_name: 'BukuKas',
-          description:
-            'Dashboard keuangan Google Sheets untuk memantau arus kas serta input masal, input teks AI, edit, dan hapus data pengeluaran dan pemasukan.',
-          start_url: '/',
-          scope: '/',
-          display: 'standalone',
-          orientation: 'portrait',
-          theme_color: '#1E3A8A',
-          background_color: '#F8FAFC',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-            {
-              src: '/icon.svg',
-              sizes: 'any',
-              type: 'image/svg+xml',
-              purpose: 'any',
-            },
-          ],
-        },
+        manifest: pwaManifest,
         workbox: {
+          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           cleanupOutdatedCaches: true,
           skipWaiting: true,
@@ -81,10 +84,26 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          // Disabled in dev because vite-plugin-pwa's dev-sw entry calls
+          // import.meta.hot.send(), which crashes in Vite 8 when HMR WebSocket
+          // is disabled or unreachable behind the preview proxy.
+          enabled: false,
         },
       }),
+      {
+        name: 'serve-dev-manifest',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            if (req.url === '/manifest.json') {
+              res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+              res.end(JSON.stringify(pwaManifest, null, 2));
+              return;
+            }
+            next();
+          });
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

@@ -1,4 +1,5 @@
 import {
+  AiRuleCatalog,
   BootstrapPayload,
   CategoryCatalog,
   DataLogEntry,
@@ -9,12 +10,14 @@ import {
 } from '../types/finance';
 import { parseCsvMatrix } from './csvParser';
 import {
+  AI_RULE_SHEET_TITLE,
   buildWriteRow,
   CATEGORY_SHEET_TITLE,
   computeOverallSummary,
   EXPENSE_SHEET_TITLE,
   INCOME_SHEET_TITLE,
   LOG_SHEET_TITLE,
+  parseAiRuleSheetABC,
   parseCategorySheetAB,
   parseExpenseRowsAD,
   parseIncomeRowsAC,
@@ -49,6 +52,8 @@ interface CachedSpreadsheetData {
   spreadsheetId: string;
   hasCustomSpreadsheetTarget: boolean;
   categories: CategoryCatalog;
+  aiRules: AiRuleCatalog;
+  aiRulesSupported: boolean;
   overallSummary: OverallSummary;
   transactions: TransactionRecord[];
   logEntries: DataLogEntry[];
@@ -95,6 +100,7 @@ interface ReadAllResponse {
   spreadsheetId?: string;
   hasCustomSpreadsheetTarget?: boolean;
   categoryRows?: string[][];
+  aiRuleRows?: string[][];
   expenseRows?: string[][];
   incomeRows?: string[][];
   logRows?: string[][];
@@ -138,7 +144,9 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
   spreadsheetTitle: string;
   spreadsheetId: string;
   hasCustomSpreadsheetTarget: boolean;
+  aiRulesSupported: boolean;
   categoryRows: string[][];
+  aiRuleRows: string[][];
   expenseRows: string[][];
   incomeRows: string[][];
   logRows: string[][];
@@ -167,7 +175,9 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
           : 'Spreadsheet Keuangan',
       spreadsheetId: '',
       hasCustomSpreadsheetTarget: Boolean(res.hasCustomSpreadsheetTarget),
+      aiRulesSupported: Array.isArray(res.aiRuleRows),
       categoryRows: Array.isArray(res.categoryRows) ? res.categoryRows : [],
+      aiRuleRows: Array.isArray(res.aiRuleRows) ? res.aiRuleRows : [],
       expenseRows: Array.isArray(res.expenseRows) ? res.expenseRows : [],
       incomeRows: Array.isArray(res.incomeRows) ? res.incomeRows : [],
       logRows: Array.isArray(res.logRows) ? res.logRows : [],
@@ -194,7 +204,9 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
     spreadsheetTitle: 'Spreadsheet Keuangan',
     spreadsheetId: '',
     hasCustomSpreadsheetTarget: false,
+    aiRulesSupported: false,
     categoryRows,
+    aiRuleRows: [],
     expenseRows,
     incomeRows,
     logRows: [],
@@ -217,6 +229,7 @@ async function loadAndCacheSpreadsheet(
   inFlightLoad = (async () => {
     const matrices = await fetchSpreadsheetMatrices(appsScriptUrl);
     const categories = parseCategorySheetAB(matrices.categoryRows);
+    const aiRules = parseAiRuleSheetABC(matrices.aiRuleRows);
     const expenseRecords = parseExpenseRowsAD(
       matrices.expenseRows,
       EXPENSE_SHEET_TITLE,
@@ -255,6 +268,8 @@ async function loadAndCacheSpreadsheet(
       spreadsheetId: matrices.spreadsheetId,
       hasCustomSpreadsheetTarget: matrices.hasCustomSpreadsheetTarget,
       categories,
+      aiRules,
+      aiRulesSupported: matrices.aiRulesSupported,
       overallSummary,
       transactions,
       logEntries,
@@ -288,8 +303,11 @@ export async function loadBootstrapData(
     expenseTabTitle: EXPENSE_SHEET_TITLE,
     incomeTabTitle: INCOME_SHEET_TITLE,
     categoryTabTitle: CATEGORY_SHEET_TITLE,
+    aiRuleTabTitle: AI_RULE_SHEET_TITLE,
     logTabTitle: LOG_SHEET_TITLE,
     categories: cached.categories,
+    aiRules: cached.aiRules,
+    aiRulesSupported: cached.aiRulesSupported,
     overallSummary: cached.overallSummary,
     initialTransactions,
     logEntries: cached.logEntries,
@@ -824,4 +842,144 @@ export async function initializeSheetsInAppsScript(
     spreadsheetTitle: res.spreadsheetTitle || 'Spreadsheet Keuangan',
     createdSheets: Array.isArray(res.createdSheets) ? res.createdSheets : [],
   };
+}
+
+export interface SaveAiRulePayload {
+  mode: 'add' | 'update';
+  sheetTitle?: string;
+  rowIndex?: number;
+  oldTitle?: string;
+  title: string;
+  instruction: string;
+  enabled: boolean;
+}
+
+export async function saveAiRuleInSheet(
+  appsScriptUrl: string | undefined,
+  payload: SaveAiRulePayload,
+): Promise<{ rowIndex?: number }> {
+  const token = getInMemorySessionToken();
+  const body =
+    payload.mode === 'add'
+      ? {
+          action: 'addAiRule',
+          sheetTitle: payload.sheetTitle || AI_RULE_SHEET_TITLE,
+          title: payload.title.trim(),
+          instruction: payload.instruction.trim(),
+          enabled: payload.enabled,
+          token,
+        }
+      : {
+          action: 'updateAiRule',
+          sheetTitle: payload.sheetTitle || AI_RULE_SHEET_TITLE,
+          rowIndex: payload.rowIndex,
+          oldTitle: payload.oldTitle || '',
+          title: payload.title.trim(),
+          instruction: payload.instruction.trim(),
+          enabled: payload.enabled,
+          token,
+        };
+
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    error?: string;
+    rowIndex?: number;
+  }>(appsScriptUrl, body);
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur aturan AI kustom memerlukan kode Apps Script terbaru. Buka menu "Setup Apps Script" → salin kode terbaru → Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal menyimpan aturan AI ke Google Sheets.');
+  }
+
+  clearSheetCache();
+  return {
+    rowIndex: typeof res.rowIndex === 'number' ? res.rowIndex : undefined,
+  };
+}
+
+export async function deleteAiRuleInSheet(
+  appsScriptUrl: string | undefined,
+  payload: { sheetTitle?: string; rowIndex?: number; title: string },
+): Promise<void> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'deleteAiRule',
+    sheetTitle: payload.sheetTitle || AI_RULE_SHEET_TITLE,
+    rowIndex: payload.rowIndex,
+    title: payload.title,
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur hapus aturan AI memerlukan kode Apps Script terbaru. Salin kode terbaru lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal menghapus aturan AI.');
+  }
+
+  clearSheetCache();
+}
+
+export async function resetAiRulesInSheet(
+  appsScriptUrl: string | undefined,
+  sheetTitle = AI_RULE_SHEET_TITLE,
+): Promise<{ count: number }> {
+  const token = getInMemorySessionToken();
+  const res = await postToAppsScript<{
+    ok?: boolean;
+    unauthorized?: boolean;
+    count?: number;
+    error?: string;
+  }>(appsScriptUrl, {
+    action: 'resetAiRules',
+    sheetTitle,
+    token,
+  });
+
+  if (res.unauthorized) {
+    notifySessionExpired();
+    throw new Error(
+      res.error || 'Sesi Anda telah berakhir. Silakan masukkan sandi kembali.',
+    );
+  }
+
+  if (res.ok !== true || res.error) {
+    const rawErr = String(res.error || '');
+    if (isLegacyAppsScriptError(rawErr)) {
+      throw new Error(
+        'Fitur reset aturan AI memerlukan kode Apps Script terbaru. Salin kode terbaru lalu Deploy New Version.',
+      );
+    }
+    throw new Error(rawErr || 'Gagal mengembalikan aturan AI bawaan.');
+  }
+
+  clearSheetCache();
+  return { count: Number(res.count) || 5 };
 }

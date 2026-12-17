@@ -14,6 +14,9 @@
     color: #0f172a;
     max-width: 100%;
     overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    touch-action: manipulation;
   }
 
   h1,
@@ -24,12 +27,42 @@
   }
 }
 
+/* Cegah auto-zoom Safari/PWA iPhone saat fokus ke input, textarea, atau select */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="hidden"]),
+  textarea,
+  select {
+    font-size: 16px;
+    line-height: 1.375;
+  }
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
 .pb-safe {
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pl-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+}
+
+.pr-safe {
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.top-safe-3 {
+  top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
+}
+
+.top-safe-header {
+  top: calc(env(safe-area-inset-top, 0px) + 3.75rem);
 }
 
 /* Dinamika tema kustom dari Chat AI Tampilan */

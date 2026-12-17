@@ -1,6 +1,7 @@
 // 1. Atur sandi masuk web di Script Properties (ACCESS_PASSWORD) atau ubah variabel di bawah ini:
 var ACCESS_PASSWORD = 'GANTI_SANDI_ANDA';
-// 2. Untuk fitur Input Teks AI & Asisten Tampilan AI, tambahkan GEMINI_API_KEY di Project Settings > Script Properties.
+// 2. Untuk fitur Input Teks AI & Asisten Tampilan AI, tambahkan GEMINI_API_KEY di Project Settings > Script Properties
+//    (opsional tambah GROQ_API_KEY gratis tanpa kartu kredit dari console.groq.com sebagai AI cadangan otomatis).
 // 3. (Opsional) Anda dapat menentukan TARGET_SPREADSHEET_ID di Script Properties atau lewat menu Pengaturan -> Sheet & Log.
 // 4. (Opsional) Bot Telegram: isi TELEGRAM_BOT_TOKEN & TELEGRAM_ALLOWED_CHAT_ID di Script Properties,
 //    lalu jalankan "aktifkanWebhookTelegram" (dengan Cloudflare Worker) atau "aktifkanPollingTelegram".
@@ -13,6 +14,7 @@ function izinkanAksesAI() {
     ensureRequiredSheetsAndColumns_(ss);
   }
   UrlFetchApp.fetch('https://generativelanguage.googleapis.com/', { muteHttpExceptions: true });
+  UrlFetchApp.fetch('https://api.groq.com/', { muteHttpExceptions: true });
   Logger.log('Izin SpreadsheetApp dan UrlFetchApp aktif.');
 }
 
@@ -101,9 +103,98 @@ function getTargetSpreadsheet_() {
   return SpreadsheetApp.getActiveSpreadsheet();
 }
 
+function parseKeyListProp_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return [];
+  var parts = s.split(/[\s,;]+/);
+  var out = [];
+  for (var i = 0; i < parts.length; i++) {
+    var k = String(parts[i] || '').trim();
+    if (k && out.indexOf(k) === -1) out.push(k);
+  }
+  return out;
+}
+
 function getGeminiApiKey() {
   var key = getScriptPropsMap()['GEMINI_API_KEY'];
   return key ? String(key).trim() : '';
+}
+
+function getGroqApiKeys_() {
+  var props = getScriptPropsMap();
+  var propNames = ['GROQ_API_KEY', 'GROQ_API_KEY_2', 'GROQ_API_KEY_BACKUP'];
+  var keys = [];
+  for (var i = 0; i < propNames.length; i++) {
+    var list = parseKeyListProp_(props[propNames[i]]);
+    for (var j = 0; j < list.length; j++) {
+      if (keys.indexOf(list[j]) === -1) keys.push(list[j]);
+    }
+  }
+  return keys;
+}
+
+function isPropEnabledTrue_(rawVal, defaultTrue) {
+  var s = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim().toLowerCase();
+  if (!s) return defaultTrue !== false;
+  return s !== 'false' && s !== '0' && s !== 'off' && s !== 'no';
+}
+
+function getAiProviderConfig_() {
+  var props = getScriptPropsMap();
+  var geminiKey = getGeminiApiKey();
+  var groqKeys = getGroqApiKeys_();
+  var geminiEnabled = isPropEnabledTrue_(props['AI_GEMINI_ENABLED'], true);
+  var groqEnabled = isPropEnabledTrue_(props['AI_GROQ_ENABLED'], true);
+  return {
+    geminiEnabled: geminiEnabled,
+    groqEnabled: groqEnabled,
+    geminiKey: geminiKey,
+    groqKeys: groqKeys,
+    geminiConfigured: Boolean(geminiKey),
+    groqConfigured: groqKeys.length > 0,
+    geminiKeyCount: geminiKey ? 1 : 0,
+    groqKeyCount: groqKeys.length
+  };
+}
+
+function maskSecretHint_(raw) {
+  var s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length <= 6) return '••••' + s.slice(-2);
+  if (s.length <= 10) return s.slice(0, 2) + '••••' + s.slice(-3);
+  return s.slice(0, 4) + '••••' + s.slice(-4);
+}
+
+function getAiProviderSummary_() {
+  var cfg = getAiProviderConfig_();
+  return {
+    geminiEnabled: cfg.geminiEnabled,
+    groqEnabled: cfg.groqEnabled,
+    geminiConfigured: cfg.geminiConfigured,
+    groqConfigured: cfg.groqConfigured,
+    geminiKeyCount: cfg.geminiKeyCount,
+    groqKeyCount: cfg.groqKeyCount,
+    geminiKeyHint: maskSecretHint_(cfg.geminiKey),
+    groqKeyHint: cfg.groqKeys.length > 0 ? maskSecretHint_(cfg.groqKeys[0]) : ''
+  };
+}
+
+function getMissingOrDisabledAiError_(cfg) {
+  if (!cfg.geminiEnabled && !cfg.groqEnabled) {
+    return 'Kedua mesin AI (Gemini & Groq) sedang dinonaktifkan di menu Pengaturan. Aktifkan minimal salah satu untuk memproses teks otomatis.';
+  }
+  if (cfg.geminiEnabled && !cfg.groqEnabled && !cfg.geminiConfigured) {
+    return 'Mesin Gemini AI aktif tetapi GEMINI_API_KEY belum diatur di Script Properties Apps Script (dan Groq sedang dinonaktifkan).';
+  }
+  if (!cfg.geminiEnabled && cfg.groqEnabled && !cfg.groqConfigured) {
+    return 'Mesin Groq AI aktif tetapi GROQ_API_KEY belum diatur di Script Properties Apps Script (dan Gemini sedang dinonaktifkan).';
+  }
+  return 'GEMINI_API_KEY atau GROQ_API_KEY belum diatur di Apps Script (Project Settings > Script Properties).';
+}
+
+function hasConfiguredAiKey_() {
+  var cfg = getAiProviderConfig_();
+  return (cfg.geminiEnabled && cfg.geminiConfigured) || (cfg.groqEnabled && cfg.groqConfigured);
 }
 
 function getSessionSecret() {
@@ -252,6 +343,35 @@ function ensureSingleSheetWithHeaders_(ss, sheetName, headers, colWidths, defaul
   return createdOrInitialized;
 }
 
+var AI_RULE_SHEET_NAME = 'ATURAN_AI';
+var DEFAULT_AI_RULES_SEED_ = [
+  [
+    'Pemisahan & Penggabungan Item',
+    'Jika item dipisah koma (,), titik koma (;), baris baru, atau masing-masing punya nominal sendiri, WAJIB pisahkan menjadi transaksi TERPISAH. Hanya gabungkan jadi 1 transaksi jika beberapa item disebut tanpa koma pemisah nominal dan hanya ada 1 nominal total di akhir (mis. "nasi pecel 3 kerupuk 2 10.000").',
+    'AKTIF'
+  ],
+  [
+    'Perkalian Qty (@ dan -an)',
+    'JANGAN pernah mengalikan jumlah barang dengan nominal secara default ("ayam 2 3rb" -> amount WAJIB 3000, description "ayam 2"). HANYA kalikan qty x harga jika ada tanda "@" ("ayam 2 @3rb" -> 6000) ATAU akhiran "an"/"-an" pada harga ("ayam 2 3rban", "ayam 2 3000-an" -> 6000).',
+    'AKTIF'
+  ],
+  [
+    'Prioritas Penerima & Kategori',
+    'Untuk pengeluaran pilih PERSIS 1 nama Kolom A KATEGORI tiap transaksi; pemasukan dikosongkan. Jika ada penerima/tujuan (untuk bapak/ibu/orang tua/keluarga/teman/kado/donasi), prioritaskan kategori penerima.',
+    'AKTIF'
+  ],
+  [
+    'Tanggal Kontekstual',
+    'Jika ada keterangan tanggal di depan/belakang teks sebagai konteks umum (mis. "Belanja kemarin, sandal 4rb, bakso 7rb"), terapkan tanggal itu ke semua transaksi yang tidak punya tanggal khusus. Jika salah satu item punya tanggal khusus sendiri, item itu memakai tanggal khususnya sendiri.',
+    'AKTIF'
+  ],
+  [
+    'Gaya Alasan AI (Note)',
+    'WAJIB isi field note dengan 1 kalimat alasan pemilihan kategori/jenis transaksi memakai bahasa Indonesia yang ramah (orang pertama "Saya") dan merujuk kata dari input & keterangan kategori Kolom B.',
+    'AKTIF'
+  ]
+];
+
 function ensureRequiredSheetsAndColumns_(ss) {
   var targetSs = ss || getTargetSpreadsheet_();
   if (!targetSs) return [];
@@ -266,6 +386,9 @@ function ensureRequiredSheetsAndColumns_(ss) {
 
   if (ensureSingleSheetWithHeaders_(targetSs, 'KATEGORI', ['kategori', 'keterangan kategori'], [180, 360], defaultCategories)) {
     created.push('KATEGORI');
+  }
+  if (ensureSingleSheetWithHeaders_(targetSs, AI_RULE_SHEET_NAME, ['judul aturan', 'isi aturan', 'aktif'], [220, 460, 100], DEFAULT_AI_RULES_SEED_)) {
+    created.push(AI_RULE_SHEET_NAME);
   }
   if (ensureSingleSheetWithHeaders_(targetSs, 'input PENGELUARAN', ['TANGGAL', 'KETERANGAN', 'KATEGORI', 'PENGELUARAN'], [130, 260, 170, 150], null)) {
     created.push('input PENGELUARAN');
@@ -412,9 +535,48 @@ function ensureLogDataSheet(ss) {
   return logSheet;
 }
 
+var _currentWebDeviceLabel = '';
+
+function cleanWebDeviceLabel_(val) {
+  return String(val || '')
+    .replace(/[\r\n\t\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+function resolveWebEntryStatusSource_(rawStatusSource) {
+  var s = String(rawStatusSource || '').trim();
+  var devLabel = _currentWebDeviceLabel;
+  if (!s) {
+    return devLabel
+      ? 'Berhasil · Web App [' + devLabel + ']'
+      : 'Berhasil · Web App BukuKas';
+  }
+  if (!devLabel) return s;
+  if (s.indexOf('[' + devLabel + ']') !== -1) return s;
+  if (/^Berhasil\s*·\s*Web App\b/i.test(s)) {
+    return s.replace(/^(Berhasil\s*·\s*Web App)\b/i, '$1 [' + devLabel + ']');
+  }
+  return s;
+}
+
 function appendLogDataEntries(ss, entries) {
   if (!Array.isArray(entries) || entries.length === 0) return;
   var timestamp = '';
+  var normalizedEntries = [];
+  for (var n = 0; n < entries.length; n++) {
+    var srcEntry = entries[n] || {};
+    normalizedEntries.push({
+      action: srcEntry.action,
+      sheetTarget: srcEntry.sheetTarget,
+      rowTarget: srcEntry.rowTarget,
+      previousData: srcEntry.previousData,
+      newData: srcEntry.newData,
+      summary: srcEntry.summary,
+      statusSource: resolveWebEntryStatusSource_(srcEntry.statusSource)
+    });
+  }
   try {
     var targetSs = ss || getTargetSpreadsheet_();
     var logSheet = ensureLogDataSheet(targetSs);
@@ -422,8 +584,8 @@ function appendLogDataEntries(ss, entries) {
     timestamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm:ss');
 
     var rowsToInsert = [];
-    for (var i = 0; i < entries.length; i++) {
-      var item = entries[i] || {};
+    for (var i = 0; i < normalizedEntries.length; i++) {
+      var item = normalizedEntries[i];
       rowsToInsert.push([
         timestamp,
         safeLogCellText(item.action || 'Perubahan Data'),
@@ -449,7 +611,7 @@ function appendLogDataEntries(ss, entries) {
   } catch (logErr) {
     Logger.log('Gagal menulis LogData: ' + String((logErr && logErr.message) || logErr));
   }
-  notifyTelegramOnWebChange_(ss, entries, timestamp);
+  notifyTelegramOnWebChange_(ss, normalizedEntries, timestamp);
 }
 
 function cleanWebNotifText_(val) {
@@ -496,7 +658,14 @@ function getWebNotifHeader_(actionName, count) {
   }
   if (actionName === 'Tambah Kategori') return '🏷 <b>Kategori Baru (Web App)</b>';
   if (actionName === 'Edit Kategori') return '🏷 <b>Kategori Diperbarui (Web App)</b>';
+  if (actionName === 'Tambah Aturan AI') return '🤖 <b>Aturan AI Baru (Web App)</b>';
+  if (actionName === 'Edit Aturan AI') return '🤖 <b>Aturan AI Diperbarui (Web App)</b>';
+  if (actionName === 'Hapus Aturan AI') return '🤖 <b>Aturan AI Dihapus (Web App)</b>';
+  if (actionName === 'Reset Aturan AI') return '🤖 <b>Aturan AI Direset (Web App)</b>';
   if (actionName === 'Pulihkan Data') return '♻️ <b>Data Dipulihkan (Web App)</b>';
+  if (actionName === 'Pengaturan Notifikasi') return '🔔 <b>Pengaturan Notifikasi Diubah (Web App)</b>';
+  if (actionName === 'Pengaturan API Key') return '🔑 <b>API Key AI Diperbarui (Web App)</b>';
+  if (actionName === 'Pengaturan Telegram') return '🤖 <b>Pengaturan Bot Telegram Diubah (Web App)</b>';
   if (
     actionName === 'Pengaturan Login' ||
     actionName === 'Ubah Sandi' ||
@@ -654,8 +823,55 @@ function buildWebChangeTelegramMessage_(ss, entries, timestamp) {
   return lines.join('\n').slice(0, 4050);
 }
 
+function isTelegramWebNotifEnabled_() {
+  return isPropEnabledTrue_(getScriptPropsMap()['TELEGRAM_WEB_NOTIF_ENABLED'], true);
+}
+
+function getNotificationSettingsSummary_() {
+  var botToken = getTelegramBotToken_();
+  var chatIds = getAllowedTelegramChatIds_();
+  return {
+    telegramWebNotifEnabled: isTelegramWebNotifEnabled_(),
+    telegramConfigured: Boolean(botToken && chatIds && chatIds.length > 0),
+    telegramChatCount: chatIds ? chatIds.length : 0
+  };
+}
+
+function getTelegramSettingsSummary_() {
+  var token = getTelegramBotToken_();
+  var chatIds = getAllowedTelegramChatIds_();
+  var triggers = [];
+  try {
+    triggers = ScriptApp.getProjectTriggers();
+  } catch (ignoreTrig) {
+    triggers = [];
+  }
+  var pollingActive = false;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'prosesAntreanTelegram') {
+      pollingActive = true;
+      break;
+    }
+  }
+  var webhookUrl = String(
+    getScriptPropsMap()['TELEGRAM_WEBHOOK_PROXY_URL'] ||
+    getScriptPropsMap()['TELEGRAM_WEBAPP_URL'] ||
+    ''
+  ).trim();
+  return {
+    telegramConfigured: Boolean(token),
+    telegramTokenHint: maskSecretHint_(token),
+    telegramAllowedChatIds: chatIds.join(', '),
+    telegramChatCount: chatIds.length,
+    telegramWebNotifEnabled: isTelegramWebNotifEnabled_(),
+    telegramPollingActive: pollingActive,
+    telegramWebhookConfigured: Boolean(webhookUrl)
+  };
+}
+
 function notifyTelegramOnWebChange_(ss, entries, timestamp) {
   try {
+    if (!isTelegramWebNotifEnabled_()) return;
     if (!Array.isArray(entries) || entries.length === 0) return;
     var botToken = getTelegramBotToken_();
     if (!botToken) return;
@@ -703,11 +919,13 @@ function computeDataRevision_(ss) {
   var expSheet = findSheet(targetSs, 'input PENGELUARAN');
   var incSheet = findSheet(targetSs, 'input PEMASUKAN');
   var catSheet = findSheet(targetSs, 'KATEGORI');
+  var aiRuleSheet = findSheet(targetSs, AI_RULE_SHEET_NAME);
   var logSheet = findSheet(targetSs, LOG_SHEET_NAME);
 
   var expLast = expSheet ? expSheet.getLastRow() : 0;
   var incLast = incSheet ? incSheet.getLastRow() : 0;
   var catLast = catSheet ? catSheet.getLastRow() : 0;
+  var aiRuleLast = aiRuleSheet ? aiRuleSheet.getLastRow() : 0;
   var logLast = logSheet ? logSheet.getLastRow() : 0;
 
   var logHead = '';
@@ -734,6 +952,7 @@ function computeDataRevision_(ss) {
     expLast,
     incLast,
     catLast,
+    aiRuleLast,
     logLast,
     logHead,
     iconRaw.length
@@ -881,6 +1100,7 @@ function buildGeminiFetchReq(target, apiKey, systemInstruction, contents, respon
 
 function parseAiJsonText(rawText) {
   var cleaned = String(rawText || '').trim();
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   cleaned = cleaned
     .replace(new RegExp('^\\x60{3}(?:json)?\\s*', 'i'), '')
     .replace(new RegExp('\\s*\\x60{3}$', 'i'), '')
@@ -965,7 +1185,7 @@ function clearFastestGeminiTarget(scriptCache, scriptProps, keyTag) {
   }
 }
 
-function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema, maxTokens, preferBudgetZero) {
+function callSingleGeminiKeyJson_(apiKey, systemInstruction, contents, responseSchema, maxTokens, preferBudgetZero) {
   var isVertexExpressKey = apiKey.indexOf('AQ.') === 0;
   var fastBatch = isVertexExpressKey
     ? (preferBudgetZero
@@ -1169,6 +1389,7 @@ function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema,
       if (/permission|urlfetchapp|auth/i.test(singleErrMsg)) {
         return {
           ok: false,
+          fatalPermission: true,
           error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
         };
       }
@@ -1203,6 +1424,7 @@ function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema,
       if (/permission|urlfetchapp|auth/i.test(batchErrMsg)) {
         return {
           ok: false,
+          fatalPermission: true,
           error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
         };
       }
@@ -1235,10 +1457,409 @@ function callFastGeminiJson(apiKey, systemInstruction, contents, responseSchema,
   if (/has not been used in project|is disabled|SERVICE_DISABLED/i.test(lastError)) {
     return {
       ok: false,
-      error: 'API Gemini pada project Google Cloud Anda belum diaktifkan, atau GEMINI_API_KEY berasal dari project yang API-nya nonaktif. Solusi termudah: buat API key gratis baru di https://aistudio.google.com/apikey lalu tempel ke Script Properties (GEMINI_API_KEY). Detail: ' + lastError
+      error: 'API Gemini pada project Google Cloud Anda belum aktif, atau GEMINI_API_KEY berasal dari project yang API-nya nonaktif. Solusi termudah: buat API key gratis baru di https://aistudio.google.com/apikey lalu tempel ke Script Properties (GEMINI_API_KEY). Detail: ' + lastError
     };
   }
   return { ok: false, error: lastError };
+}
+
+function extractPromptTextFromContents_(contents) {
+  if (!Array.isArray(contents)) return String(contents || '');
+  var chunks = [];
+  for (var i = 0; i < contents.length; i++) {
+    var parts = (contents[i] && contents[i].parts) || [];
+    for (var j = 0; j < parts.length; j++) {
+      if (parts[j] && parts[j].text) {
+        chunks.push(String(parts[j].text));
+      }
+    }
+  }
+  return chunks.join('\n\n');
+}
+
+function extractInlineMediaFromContents_(contents) {
+  var images = [];
+  var audios = [];
+  if (!Array.isArray(contents)) return { images: images, audios: audios };
+  for (var i = 0; i < contents.length; i++) {
+    var parts = (contents[i] && contents[i].parts) || [];
+    for (var j = 0; j < parts.length; j++) {
+      var inline = parts[j] && parts[j].inlineData;
+      if (!inline || !inline.data || !inline.mimeType) continue;
+      var mt = String(inline.mimeType).toLowerCase();
+      if (mt.indexOf('image/') === 0) {
+        images.push({ mimeType: mt, data: String(inline.data) });
+      } else if (mt.indexOf('audio/') === 0) {
+        audios.push({ mimeType: mt, data: String(inline.data) });
+      }
+    }
+  }
+  return { images: images, audios: audios };
+}
+
+function getAudioFilenameForMime_(mimeType) {
+  var mt = String(mimeType || '').toLowerCase();
+  if (mt.indexOf('ogg') !== -1 || mt.indexOf('opus') !== -1) return 'voice.ogg';
+  if (mt.indexOf('mp4') !== -1 || mt.indexOf('m4a') !== -1 || mt.indexOf('aac') !== -1) return 'voice.m4a';
+  if (mt.indexOf('mpeg') !== -1 || mt.indexOf('mp3') !== -1) return 'voice.mp3';
+  if (mt.indexOf('wav') !== -1) return 'voice.wav';
+  return 'voice.webm';
+}
+
+function transcribeAudioWithGroq_(groqKey, audioItem) {
+  try {
+    var bytes = Utilities.base64Decode(audioItem.data);
+    var blob = Utilities.newBlob(bytes, audioItem.mimeType, getAudioFilenameForMime_(audioItem.mimeType));
+    var whisperModels = ['whisper-large-v3-turbo', 'whisper-large-v3'];
+    var lastErr = 'Gagal mentranskripsi audio via Groq Whisper.';
+    for (var w = 0; w < whisperModels.length; w++) {
+      var res = UrlFetchApp.fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'post',
+        headers: {
+          'Authorization': 'Bearer ' + groqKey
+        },
+        payload: {
+          model: whisperModels[w],
+          language: 'id',
+          response_format: 'json',
+          file: blob
+        },
+        muteHttpExceptions: true
+      });
+      var code = res.getResponseCode();
+      var body = res.getContentText();
+      if (code >= 200 && code < 300) {
+        var parsed = JSON.parse(body);
+        var text = String((parsed && parsed.text) || '').trim();
+        if (text) {
+          return { ok: true, text: text, whisperModel: whisperModels[w] };
+        }
+        lastErr = 'Suara tidak terdengar jelas untuk ditranskripsi.';
+      } else {
+        lastErr = 'Groq Whisper error (' + code + ')';
+        try {
+          var errObj = JSON.parse(body);
+          if (errObj && errObj.error && errObj.error.message) {
+            lastErr = errObj.error.message;
+          }
+        } catch (ignoreW) {}
+      }
+    }
+    return { ok: false, error: lastErr };
+  } catch (err) {
+    return { ok: false, error: 'Gagal memproses audio di Groq: ' + String((err && err.message) || err) };
+  }
+}
+
+function describeSchemaForJsonPrompt_(schema) {
+  if (!schema || typeof schema !== 'object' || !schema.properties) return '';
+  var keys = Object.keys(schema.properties);
+  if (keys.length === 0) return '';
+  var lines = ['Format JSON wajib objek dengan properti: ' + keys.join(', ') + '.'];
+  for (var i = 0; i < keys.length; i++) {
+    var prop = schema.properties[keys[i]];
+    if (prop && prop.type === 'ARRAY' && prop.items && prop.items.properties) {
+      lines.push('Setiap elemen "' + keys[i] + '" wajib objek dengan key: ' + Object.keys(prop.items.properties).join(', ') + '.');
+    } else if (prop && prop.type === 'OBJECT' && prop.properties) {
+      lines.push('Properti "' + keys[i] + '" berisi objek dengan key opsional: ' + Object.keys(prop.properties).join(', ') + '.');
+    }
+  }
+  return lines.join('\n');
+}
+
+function isGroqChatCandidateId_(modelId) {
+  var id = String(modelId || '').trim().toLowerCase();
+  if (!id) return false;
+  if (/whisper|tts|guard|orpheus|embed|moderation|safeguard|playai/i.test(id)) {
+    return false;
+  }
+  return true;
+}
+
+function getRankedGroqModels_(groqKey) {
+  var preferredOrder = [
+    'llama-3.3-70b-versatile',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'meta-llama/llama-4-maverick-17b-128e-instruct',
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
+    'qwen/qwen3-32b',
+    'llama-3.1-8b-instant',
+    'gemma2-9b-it'
+  ];
+
+  var scriptCache = CacheService.getScriptCache();
+  var keyTag = groqKey.slice(0, 8) + '_' + groqKey.slice(-4);
+  var cacheKey = 'GROQ_MODELS_V1_' + keyTag;
+  var discovered = null;
+
+  try {
+    var cachedJson = scriptCache.get(cacheKey);
+    if (cachedJson) {
+      var parsedCache = JSON.parse(cachedJson);
+      if (Array.isArray(parsedCache) && parsedCache.length > 0) {
+        discovered = parsedCache;
+      }
+    }
+  } catch (ignoreCache) {}
+
+  if (!discovered) {
+    try {
+      var listRes = UrlFetchApp.fetch('https://api.groq.com/openai/v1/models', {
+        method: 'get',
+        headers: {
+          'Authorization': 'Bearer ' + groqKey
+        },
+        muteHttpExceptions: true
+      });
+      if (listRes.getResponseCode() >= 200 && listRes.getResponseCode() < 300) {
+        var listData = JSON.parse(listRes.getContentText());
+        var rows = Array.isArray(listData && listData.data) ? listData.data : [];
+        var activeIds = [];
+        for (var i = 0; i < rows.length; i++) {
+          var row = rows[i] || {};
+          if (row.active === false) continue;
+          var mid = String(row.id || '').trim();
+          if (isGroqChatCandidateId_(mid) && activeIds.indexOf(mid) === -1) {
+            activeIds.push(mid);
+          }
+        }
+        if (activeIds.length > 0) {
+          activeIds.sort(function(a, b) {
+            var ia = preferredOrder.indexOf(a);
+            var ib = preferredOrder.indexOf(b);
+            if (ia !== -1 && ib !== -1) return ia - ib;
+            if (ia !== -1) return -1;
+            if (ib !== -1) return 1;
+            return a.localeCompare(b);
+          });
+          discovered = activeIds;
+          try {
+            scriptCache.put(cacheKey, JSON.stringify(discovered.slice(0, 12)), 21600);
+          } catch (ignorePut) {}
+        }
+      }
+    } catch (ignoreListErr) {}
+  }
+
+  var baseList = discovered && discovered.length > 0
+    ? discovered
+    : [
+        'llama-3.3-70b-versatile',
+        'meta-llama/llama-4-scout-17b-16e-instruct',
+        'openai/gpt-oss-120b',
+        'qwen/qwen3-32b',
+        'llama-3.1-8b-instant'
+      ];
+
+  var fastModelId = '';
+  try {
+    fastModelId = String(scriptCache.get('FAST_GROQ_V1_' + keyTag) || '').trim();
+  } catch (ignoreFast) {}
+
+  if (fastModelId && baseList.indexOf(fastModelId) !== -1) {
+    var reordered = [fastModelId];
+    for (var k = 0; k < baseList.length; k++) {
+      if (baseList[k] !== fastModelId) reordered.push(baseList[k]);
+    }
+    return { models: reordered, cacheKey: cacheKey, fastKey: 'FAST_GROQ_V1_' + keyTag };
+  }
+  return { models: baseList, cacheKey: cacheKey, fastKey: 'FAST_GROQ_V1_' + keyTag };
+}
+
+function callGroqJsonWithKey_(groqKey, systemInstruction, contents, responseSchema, maxTokens) {
+  var modelPlan = getRankedGroqModels_(groqKey);
+  var media = extractInlineMediaFromContents_(contents);
+  var userText = extractPromptTextFromContents_(contents);
+  var usedWhisperLabel = '';
+
+  if (media.audios.length > 0) {
+    var txRes = transcribeAudioWithGroq_(groqKey, media.audios[0]);
+    if (!txRes.ok) {
+      return { ok: false, error: txRes.error };
+    }
+    usedWhisperLabel = txRes.whisperModel || 'whisper';
+    userText = (userText ? userText + '\n\n' : '') + 'Transkrip suara pengguna:\n' + txRes.text;
+  }
+
+  var models = modelPlan.models.slice(0, 4);
+  if (media.images.length > 0) {
+    var visionPreferred = [
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'meta-llama/llama-4-maverick-17b-128e-instruct'
+    ];
+    var visionModels = [];
+    for (var vp = 0; vp < visionPreferred.length; vp++) {
+      visionModels.push(visionPreferred[vp]);
+    }
+    for (var vm = 0; vm < modelPlan.models.length; vm++) {
+      var cand = modelPlan.models[vm];
+      if (/llama-4|vision|scout|maverick/i.test(cand) && visionModels.indexOf(cand) === -1) {
+        visionModels.push(cand);
+      }
+    }
+    models = visionModels.slice(0, 3);
+  }
+
+  var schemaHint = describeSchemaForJsonPrompt_(responseSchema);
+  var sysText = String(systemInstruction || '') +
+    '\n\nWAJIB: Balas HANYA dengan 1 objek JSON valid tanpa teks pengantar dan tanpa markdown.' +
+    (schemaHint ? '\n' + schemaHint : '');
+  var lastErr = 'Gagal menghubungi Groq AI.';
+  var scriptCache = CacheService.getScriptCache();
+
+  var userMessageContent = userText;
+  if (media.images.length > 0) {
+    userMessageContent = [{ type: 'text', text: userText }];
+    for (var imgIdx = 0; imgIdx < media.images.length; imgIdx++) {
+      userMessageContent.push({
+        type: 'image_url',
+        image_url: {
+          url: 'data:' + media.images[imgIdx].mimeType + ';base64,' + media.images[imgIdx].data
+        }
+      });
+    }
+  }
+
+  for (var m = 0; m < models.length; m++) {
+    var modelId = models[m];
+    var useJsonMode = true;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        var reqBody = {
+          model: modelId,
+          messages: [
+            { role: 'system', content: sysText },
+            { role: 'user', content: userMessageContent }
+          ],
+          temperature: 0.1,
+          max_tokens: Math.min(Math.max(Number(maxTokens) || 1500, 512), 8192)
+        };
+        if (useJsonMode) {
+          reqBody.response_format = { type: 'json_object' };
+        }
+
+        var res = UrlFetchApp.fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'post',
+          contentType: 'application/json',
+          headers: {
+            'Authorization': 'Bearer ' + groqKey
+          },
+          payload: JSON.stringify(reqBody),
+          muteHttpExceptions: true
+        });
+        var code = res.getResponseCode();
+        var rawBody = res.getContentText();
+
+        if (code >= 200 && code < 300) {
+          var data = JSON.parse(rawBody);
+          var textOut = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || '';
+          var parsedObj = parseAiJsonText(textOut);
+          if (parsedObj) {
+            if (media.images.length === 0) {
+              try {
+                scriptCache.put(modelPlan.fastKey, modelId, 21600);
+              } catch (ignoreCachePut) {}
+            }
+            if (media.audios.length > 0 && !parsedObj.transcript && usedWhisperLabel && txRes && txRes.text) {
+              parsedObj.transcript = txRes.text;
+            }
+            return {
+              ok: true,
+              parsed: parsedObj,
+              usedApi: usedWhisperLabel
+                ? 'Groq ' + usedWhisperLabel + ' + ' + modelId + ' (Gratis)'
+                : 'Groq ' + modelId + ' (Gratis)'
+            };
+          }
+          lastErr = 'Respons Groq AI tidak dalam format JSON yang valid.';
+          break;
+        }
+
+        var gMsg = 'Groq API error (' + code + ')';
+        try {
+          var gErr = JSON.parse(rawBody);
+          if (gErr && gErr.error && gErr.error.message) {
+            gMsg = gErr.error.message;
+          }
+        } catch (ignoreG) {}
+
+        if (code === 400 && useJsonMode && /response_format|json_object|json mode/i.test(gMsg)) {
+          useJsonMode = false;
+          continue;
+        }
+        lastErr = gMsg;
+        if (code === 401 || /invalid api key|unauthorized/i.test(gMsg)) {
+          return { ok: false, error: 'GROQ_API_KEY tidak valid: ' + gMsg };
+        }
+        break;
+      } catch (groqErr) {
+        var groqErrMsg = String((groqErr && groqErr.message) || groqErr || '');
+        if (/permission|urlfetchapp|auth/i.test(groqErrMsg)) {
+          return {
+            ok: false,
+            fatalPermission: true,
+            error: 'Izin UrlFetchApp di Apps Script belum diaktifkan. Buka editor Apps Script, pilih fungsi "izinkanAksesAI", klik Run dan izinkan akses, lalu Deploy New Version.'
+          };
+        }
+        lastErr = 'Gagal memanggil Groq API: ' + groqErrMsg;
+        break;
+      }
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
+function callFastGeminiJson(apiKeyOrUnused, systemInstruction, contents, responseSchema, maxTokens, preferBudgetZero) {
+  var cfg = getAiProviderConfig_();
+  var geminiKey = cfg.geminiEnabled ? (cfg.geminiKey || String(apiKeyOrUnused || '').trim()) : '';
+  var groqKeys = cfg.groqEnabled ? cfg.groqKeys : [];
+
+  if (!geminiKey && groqKeys.length === 0) {
+    return {
+      ok: false,
+      error: getMissingOrDisabledAiError_(cfg)
+    };
+  }
+
+  var lastGeminiErr = '';
+  var lastGroqErr = '';
+
+  if (geminiKey) {
+    var gRes = callSingleGeminiKeyJson_(
+      geminiKey,
+      systemInstruction,
+      contents,
+      responseSchema,
+      maxTokens,
+      preferBudgetZero
+    );
+    if (gRes.ok || gRes.fatalPermission) {
+      return gRes;
+    }
+    if (gRes.error) lastGeminiErr = gRes.error;
+  }
+
+  // Fallback ke Groq AI (atau mesin utama jika Gemini dimatikan di Pengaturan)
+  for (var g = 0; g < groqKeys.length; g++) {
+    var groqRes = callGroqJsonWithKey_(
+      groqKeys[g],
+      systemInstruction,
+      contents,
+      responseSchema,
+      maxTokens
+    );
+    if (groqRes.ok || groqRes.fatalPermission) {
+      return groqRes;
+    }
+    if (groqRes.error) lastGroqErr = groqRes.error;
+  }
+
+  if (lastGeminiErr && lastGroqErr) {
+    return { ok: false, error: lastGeminiErr + ' (Info Groq: ' + lastGroqErr + ')' };
+  }
+  return { ok: false, error: lastGeminiErr || lastGroqErr || 'Gagal menghubungi layanan AI.' };
 }
 
 var CORRECTION_FILLER_WORDS_GAS_ = {
@@ -1431,14 +2052,267 @@ function readCategoryRulesFromSheet_(ss) {
   return rules;
 }
 
-function parseTransactionsCore_(text, rawRules, rawRefDate) {
-  var apiKey = getGeminiApiKey();
-  if (!apiKey) {
+function parseAiRuleEnabledCell_(rawVal) {
+  if (typeof rawVal === 'boolean') return rawVal;
+  var s = String(rawVal === undefined || rawVal === null ? '' : rawVal).trim().toLowerCase();
+  if (!s) return true;
+  return s !== 'nonaktif' && s !== 'tidak' && s !== 'false' && s !== '0' && s !== 'off' && s !== 'no';
+}
+
+function readAiRulesFromSheet_(ss) {
+  if (!ss) return [];
+  var sheet = findSheet(ss, AI_RULE_SHEET_NAME);
+  if (!sheet) {
+    var outFallback = [];
+    for (var d = 0; d < DEFAULT_AI_RULES_SEED_.length; d++) {
+      outFallback.push({
+        title: DEFAULT_AI_RULES_SEED_[d][0],
+        instruction: DEFAULT_AI_RULES_SEED_[d][1],
+        enabled: true,
+        rowIndex: d + 2
+      });
+    }
+    return outFallback;
+  }
+  var rows = readSheetDisplayRows(ss, AI_RULE_SHEET_NAME, 3);
+  var rules = [];
+  for (var i = 0; i < rows.length; i++) {
+    var title = String((rows[i] && rows[i][0]) || '').trim();
+    var instruction = String((rows[i] && rows[i][1]) || '').trim();
+    var enabledRaw = String((rows[i] && rows[i][2]) || '').trim();
+    if (!title && !instruction) continue;
+    var normTitle = title.toLowerCase();
+    var normInst = instruction.toLowerCase();
+    if (i === 0 && (normTitle === 'judul aturan' || normTitle === 'aturan' || normInst === 'isi aturan')) continue;
+    rules.push({
+      title: title || ('Aturan #' + (i + 1)),
+      instruction: instruction,
+      enabled: parseAiRuleEnabledCell_(enabledRaw),
+      rowIndex: i + 1
+    });
+  }
+  return rules;
+}
+
+function shiftIsoDateGas_(baseIso, offsetDays) {
+  var m = String(baseIso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return baseIso;
+  var d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(offsetDays || 0)));
+  var yy = d.getUTCFullYear();
+  var mm = ('0' + (d.getUTCMonth() + 1)).slice(-2);
+  var dd = ('0' + d.getUTCDate()).slice(-2);
+  return yy + '-' + mm + '-' + dd;
+}
+
+var ID_MONTH_MAP_GAS_ = {
+  jan: 1, januari: 1,
+  feb: 2, februari: 2,
+  mar: 3, maret: 3,
+  apr: 4, april: 4,
+  mei: 5,
+  jun: 6, juni: 6,
+  jul: 7, juli: 7,
+  agu: 8, agustus: 8, ags: 8,
+  sep: 9, september: 9,
+  okt: 10, oktober: 10,
+  nov: 11, november: 11,
+  des: 12, desember: 12
+};
+
+function makeValidIsoDateGas_(yr, mon, day) {
+  var y = Number(yr);
+  var m = Number(mon);
+  var d = Number(day);
+  if (!isFinite(y) || !isFinite(m) || !isFinite(d) || m < 1 || m > 12 || d < 1 || d > 31) {
+    return '';
+  }
+  var check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== (m - 1) || check.getUTCDate() !== d) {
+    return '';
+  }
+  return y + '-' + ('0' + m).slice(-2) + '-' + ('0' + d).slice(-2);
+}
+
+function extractIndonesianDateFromText_(segment, refDate) {
+  var s = String(segment || '').trim();
+  if (!s) return null;
+  var refMatch = String(refDate || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  var refYear = refMatch ? Number(refMatch[1]) : new Date().getFullYear();
+  var refMonth = refMatch ? Number(refMatch[2]) : (new Date().getMonth() + 1);
+
+  var isoM = s.match(/(?:^|\s|\(|\[)(?:tgl|tanggal)?\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?=$|\s|\)|\]|,|\.)/i);
+  if (isoM) {
+    var isoDate = makeValidIsoDateGas_(Number(isoM[1]), Number(isoM[2]), Number(isoM[3]));
+    if (isoDate) return { date: isoDate, matchedText: isoM[0].trim() };
+  }
+
+  var monthNameM = s.match(/(?:^|\s|\(|\[)(?:tgl|tanggal)?\s*(\d{1,2})\s+(januari|jan|februari|feb|maret|mar|april|apr|mei|juni|jun|juli|jul|agustus|agu|ags|september|sep|oktober|okt|november|nov|desember|des)(?:\s+(\d{2,4}))?(?=$|\s|\)|\]|,|\.)/i);
+  if (monthNameM) {
+    var mNum = ID_MONTH_MAP_GAS_[monthNameM[2].toLowerCase()];
+    var yrRaw = monthNameM[3] ? Number(monthNameM[3]) : refYear;
+    if (yrRaw < 100) yrRaw += 2000;
+    var mnDate = makeValidIsoDateGas_(yrRaw, mNum, Number(monthNameM[1]));
+    if (mnDate) return { date: mnDate, matchedText: monthNameM[0].trim() };
+  }
+
+  var dmyM = s.match(/(?:^|\s|\(|\[)(?:tgl|tanggal)?\s*(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?(?=$|\s|\)|\]|,|\.)/i);
+  if (dmyM) {
+    var dVal = Number(dmyM[1]);
+    var mVal = Number(dmyM[2]);
+    var yVal = dmyM[3] ? Number(dmyM[3]) : refYear;
+    if (yVal < 100) yVal += 2000;
+    if (mVal > 12 && dVal <= 12) {
+      var tmpDm = dVal;
+      dVal = mVal;
+      mVal = tmpDm;
+    }
+    var dmyDate = makeValidIsoDateGas_(yVal, mVal, dVal);
+    if (dmyDate) return { date: dmyDate, matchedText: dmyM[0].trim() };
+  }
+
+  var tglOnlyM = s.match(/(?:^|\s|\(|\[)(?:tgl|tanggal)\s+(\d{1,2})(?=$|\s|\)|\]|,|\.)/i);
+  if (tglOnlyM) {
+    var dayOnlyDate = makeValidIsoDateGas_(refYear, refMonth, Number(tglOnlyM[1]));
+    if (dayOnlyDate) return { date: dayOnlyDate, matchedText: tglOnlyM[0].trim() };
+  }
+
+  var nDaysAgoM = s.match(/\b(\d{1,2})\s+hari\s+(?:yg\s+|yang\s+)?lalu\b/i);
+  if (nDaysAgoM) {
+    var daysN = Math.min(365, Math.max(1, Number(nDaysAgoM[1])));
+    return { date: shiftIsoDateGas_(refDate, -daysN), matchedText: nDaysAgoM[0] };
+  }
+
+  var kemDuluM = s.match(/\b(?:kemarin\s+dulu|kemaren\s+dulu|lusa\s+lalu)\b/i);
+  if (kemDuluM) {
+    return { date: shiftIsoDateGas_(refDate, -2), matchedText: kemDuluM[0] };
+  }
+
+  var kemM = s.match(/\b(?:kemarin|kmrn|kemaren|yesterday)\b/i);
+  if (kemM) {
+    return { date: shiftIsoDateGas_(refDate, -1), matchedText: kemM[0] };
+  }
+
+  var todayM = s.match(/\b(?:hari\s+ini|today|barusan)\b/i);
+  if (todayM) {
+    return { date: refDate, matchedText: todayM[0] };
+  }
+
+  return null;
+}
+
+function segmentHasAmountGas_(seg, matchedDateText) {
+  var cleaned = String(seg || '');
+  if (matchedDateText) {
+    cleaned = cleaned.replace(matchedDateText, ' ');
+  }
+  return /(?:\d+(?:[.,]\d+)?\s*(?:rb|ribu|k|jt|juta|rban|kan)\b|\brp\s*\d+|\b\d{1,3}(?:[.,]\d{3})+\b|\b\d{4,}\b)/i.test(cleaned);
+}
+
+function applyContextualDatesGuard_(cleanText, normalizedItems, refDate) {
+  if (!Array.isArray(normalizedItems) || normalizedItems.length === 0) return normalizedItems;
+  var rawSegments = String(cleanText || '').split(/[,;\n]+/);
+  var segments = [];
+  for (var i = 0; i < rawSegments.length; i++) {
+    var trimmed = String(rawSegments[i] || '').trim();
+    if (trimmed) segments.push(trimmed);
+  }
+  if (segments.length === 0) return normalizedItems;
+
+  var globalDate = '';
+  var segDates = [];
+  var itemSegments = [];
+
+  for (var sIdx = 0; sIdx < segments.length; sIdx++) {
+    var seg = segments[sIdx];
+    var dInfo = extractIndonesianDateFromText_(seg, refDate);
+    var hasAmt = segmentHasAmountGas_(seg, dInfo ? dInfo.matchedText : '');
+    segDates.push({
+      seg: seg,
+      dateInfo: dInfo,
+      hasAmount: hasAmt
+    });
+    if (hasAmt) {
+      itemSegments.push({ segIndex: sIdx, seg: seg, dateInfo: dInfo });
+    }
+  }
+
+  // 1. Cek tanggal global di segmen paling depan tanpa nominal (mis. "Belanja kemarin, sandal 4rb, ...")
+  if (segDates.length >= 2 && !segDates[0].hasAmount && segDates[0].dateInfo) {
+    globalDate = segDates[0].dateInfo.date;
+  }
+  // 2. Cek tanggal global di segmen paling belakang tanpa nominal (mis. "... , jajan nafa 8rb, kemarin")
+  if (!globalDate && segDates.length >= 2 && !segDates[segDates.length - 1].hasAmount && segDates[segDates.length - 1].dateInfo) {
+    globalDate = segDates[segDates.length - 1].dateInfo.date;
+  }
+  // 3. Cek frasa tanggal tepat di awal teks meski menempel item pertama (mis. "kemarin beli sandal 4rb, bakso 7rb")
+  if (!globalDate && segDates.length >= 2 && segDates[0].hasAmount && segDates[0].dateInfo) {
+    var firstLower = segDates[0].seg.toLowerCase();
+    var firstMatchedLower = segDates[0].dateInfo.matchedText.toLowerCase();
+    var posFront = firstLower.indexOf(firstMatchedLower);
+    if (posFront !== -1 && posFront <= 18) {
+      var prefixBeforeDate = firstLower.slice(0, posFront).trim();
+      if (!prefixBeforeDate || /^(?:belanja|catat|pengeluaran|pemasukan|transaksi|jajan|beli|tgl|tanggal|pada|:|-)+$/.test(prefixBeforeDate)) {
+        globalDate = segDates[0].dateInfo.date;
+      }
+    }
+  }
+  // 4. Cek frasa tanggal di akhir teks setelah nominal item terakhir (mis. "sandal 4rb, bakso 7rb, jajan nafa 8rb kemarin")
+  if (!globalDate && segDates.length >= 2) {
+    var lastEntry = segDates[segDates.length - 1];
+    if (lastEntry.hasAmount && lastEntry.dateInfo) {
+      var tailPos = lastEntry.seg.toLowerCase().lastIndexOf(lastEntry.dateInfo.matchedText.toLowerCase());
+      if (tailPos !== -1) {
+        var afterDate = lastEntry.seg.slice(tailPos + lastEntry.dateInfo.matchedText.length).replace(/[\])"'.,\s]+/g, '');
+        var beforeDate = lastEntry.seg.slice(0, tailPos);
+        if (!afterDate && segmentHasAmountGas_(beforeDate, '')) {
+          globalDate = lastEntry.dateInfo.date;
+        }
+      }
+    }
+  }
+
+  for (var nIdx = 0; nIdx < normalizedItems.length; nIdx++) {
+    var item = normalizedItems[nIdx];
+    var matchedSeg = null;
+    if (itemSegments.length === normalizedItems.length) {
+      matchedSeg = itemSegments[nIdx];
+    } else if (itemSegments.length > 0) {
+      var descLower = String(item.description || '').toLowerCase();
+      var descWords = descLower.split(/\s+/).filter(function(w) { return w.length >= 3; });
+      for (var isIdx = 0; isIdx < itemSegments.length; isIdx++) {
+        var candLower = itemSegments[isIdx].seg.toLowerCase();
+        var hit = false;
+        for (var dw = 0; dw < descWords.length; dw++) {
+          if (candLower.indexOf(descWords[dw]) !== -1) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) {
+          matchedSeg = itemSegments[isIdx];
+          break;
+        }
+      }
+    }
+
+    if (matchedSeg && matchedSeg.dateInfo && matchedSeg.dateInfo.date) {
+      item.date = matchedSeg.dateInfo.date;
+    } else if (globalDate) {
+      item.date = globalDate;
+    }
+  }
+
+  return normalizedItems;
+}
+
+function parseTransactionsCore_(text, rawRules, rawRefDate, rawAiRules) {
+  if (!hasConfiguredAiKey_()) {
     return {
       ok: false,
-      error: 'GEMINI_API_KEY belum diatur di Apps Script (Project Settings > Script Properties).'
+      error: getMissingOrDisabledAiError_(getAiProviderConfig_())
     };
   }
+  var apiKey = getGeminiApiKey();
 
   var cleanText = String(text || '').trim();
   if (!cleanText) {
@@ -1457,6 +2331,53 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
     }
   }
 
+  var aiRulesSource = [];
+  if (Array.isArray(rawAiRules)) {
+    for (var ra = 0; ra < rawAiRules.length; ra++) {
+      var raObj = rawAiRules[ra] || {};
+      var raTitle = String(raObj.title || '').trim();
+      var raInst = String(raObj.instruction || '').trim();
+      if (!raTitle && !raInst) continue;
+      aiRulesSource.push({
+        title: raTitle || ('Aturan #' + (ra + 1)),
+        instruction: raInst,
+        enabled: raObj.enabled !== false
+      });
+    }
+  } else {
+    try {
+      var ssAi = getTargetSpreadsheet_();
+      if (ssAi) {
+        aiRulesSource = readAiRulesFromSheet_(ssAi);
+      }
+    } catch (ignoreAiSheetErr) {}
+    if (!Array.isArray(aiRulesSource) || aiRulesSource.length === 0) {
+      for (var ds = 0; ds < DEFAULT_AI_RULES_SEED_.length; ds++) {
+        aiRulesSource.push({
+          title: DEFAULT_AI_RULES_SEED_[ds][0],
+          instruction: DEFAULT_AI_RULES_SEED_[ds][1],
+          enabled: true
+        });
+      }
+    }
+  }
+
+  var activeAiRules = [];
+  var contextualDateRuleDisabled = false;
+  for (var arIdx = 0; arIdx < aiRulesSource.length; arIdx++) {
+    var curRule = aiRulesSource[arIdx];
+    if (!curRule) continue;
+    if (curRule.enabled === false) {
+      if (/tanggal\s*kontekstual/i.test(String(curRule.title || ''))) {
+        contextualDateRuleDisabled = true;
+      }
+      continue;
+    }
+    if (String(curRule.instruction || '').trim()) {
+      activeAiRules.push(curRule);
+    }
+  }
+
   var refDate = String(rawRefDate || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
     var tzFallback = Session.getScriptTimeZone() || 'Asia/Jakarta';
@@ -1468,6 +2389,7 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
     } catch (ignoreTz) {}
     refDate = Utilities.formatDate(new Date(), tzFallback, 'yyyy-MM-dd');
   }
+  var yesterdayDate = shiftIsoDateGas_(refDate, -1);
 
   var rulesLines = [];
   if (categoryRules.length > 0) {
@@ -1478,19 +2400,27 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
     rulesLines.push('1. "Lainnya" — pengeluaran umum');
   }
 
-  var systemInstruction = [
+  var sysLines = [
     'Ekstrak catatan transaksi Indonesia ke JSON array "transactions".',
-    '1. PEMISAHAN WAJIB: Jika item dipisah koma (,), titik koma (;), atau baris baru, ATAU masing-masing item punya nominal sendiri (contoh: "Bakpao 3rb, ayam goreng 5rb, pentol 6rb"), WAJIB pisahkan menjadi transaksi TERPISAH (3 objek berbeda: 3000, 5000, 6000). JANGAN PERNAH digabung jadi 1 transaksi.',
-    '2. PENGGABUNGAN HANYA JIKA: beberapa item disebut TANPA koma pemisah nominal dan hanya ada 1 nominal di akhir (contoh: "nasi pecel 3 kerupuk 2 10.000" -> 1 transaksi total 10000).',
-    '3. type: "pengeluaran"|"pemasukan" (default pengeluaran).',
-    '4. category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "". Evaluasi tiap item; jika ada penerima/tujuan (untuk bapak/ibu/orang tua/keluarga/teman/kado/donasi), prioritaskan kategori penerima.',
-    '5. amount: integer IDR ("3rb"/"3k"=3000, "10.000"=10000, "1.5jt"=1500000). ATURAN PERKALIAN KETAT: JANGAN PERNAH mengalikan qty x nominal ("ayam 2 3rb" -> amount WAJIB 3000, description "ayam 2"; "bakso 3 15rb" -> amount 15000). HANYA kalikan qty x harga jika ada tanda "@" ("ayam 2 @3rb" -> 6000) ATAU akhiran "an"/"-an" pada harga ("ayam 2 3rban", "ayam 2 3000-an" -> 6000).',
-    '6. date: YYYY-MM-DD (hari ini ' + refDate + '). description: ringkas & jelas per item.',
-    '7. note: WAJIB isi 1 kalimat alasan pemilihan kategori/jenis transaksi dengan bahasa Indonesia yang ramah, interaktif (orang pertama "Saya"), dan spesifik merujuk teks input & keterangan kategori (Kolom B). Contoh: "Saya masukkan ke kategori Keluarga karena ada nama Bapak Wawan di keterangan kategori.", "Saya masukkan ke kategori Makan & Minum karena tercatat jajan bakpao.", atau "Saya catat sebagai Pemasukan karena ini uang masuk dari gaji." Dilarang menulis kalimat generik.'
-  ].join('\n');
+    'FORMAT WAJIB SETIAP OBJEK:',
+    '- type: "pengeluaran"|"pemasukan" (default pengeluaran).',
+    '- category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "".',
+    '- amount: integer IDR bulat > 0 ("3rb"/"3k"=3000, "10.000"=10000, "1.5jt"=1500000).',
+    '- date: YYYY-MM-DD (hari ini = ' + refDate + ', kemarin = ' + yesterdayDate + ').',
+    '- description: ringkas, bersih tanpa kata tanggal/nominal.',
+    '- note: 1 kalimat alasan pemilihan kategori/jenis transaksi dalam bahasa Indonesia.',
+    '- Frasa pengantar/penutup tanggal tanpa nominal (contoh: "Belanja kemarin") BUKAN transaksi.'
+  ];
+  if (activeAiRules.length > 0) {
+    sysLines.push('ATURAN INPUT TRANSAKSI DARI PENGGUNA (WAJIB DIPATUHI):');
+    for (var aIdx = 0; aIdx < activeAiRules.length; aIdx++) {
+      sysLines.push((aIdx + 1) + '. [' + activeAiRules[aIdx].title + '] ' + activeAiRules[aIdx].instruction);
+    }
+  }
+  var systemInstruction = sysLines.join('\n');
 
   var userPrompt = [
-    'Tanggal: ' + refDate,
+    'Tanggal: ' + refDate + ' (kemarin: ' + yesterdayDate + ')',
     'Kategori:',
     rulesLines.join('\n'),
     'Teks: ' + cleanText
@@ -1537,6 +2467,9 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
     var item = normalizeParsedItem(rawItems[x], categoryNames, refDate);
     if (item) normalized.push(item);
   }
+  if (!contextualDateRuleDisabled) {
+    normalized = applyContextualDatesGuard_(cleanText, normalized, refDate);
+  }
 
   if (normalized.length === 0) {
     return {
@@ -1549,7 +2482,299 @@ function parseTransactionsCore_(text, rawRules, rawRefDate) {
 }
 
 function handleParseTransactions(body) {
-  return jsonOutput(parseTransactionsCore_(body.text, body.categoryRules, body.referenceDate));
+  return jsonOutput(parseTransactionsCore_(body.text, body.categoryRules, body.referenceDate, body.aiRules));
+}
+
+function resolveAiParseRulesAndDates_(rawRules, rawRefDate, rawAiRules) {
+  var inputRules = Array.isArray(rawRules) ? rawRules : [];
+  var categoryRules = [];
+  var categoryNames = [];
+  for (var i = 0; i < inputRules.length; i++) {
+    var rName = String((inputRules[i] && inputRules[i].name) || '').trim();
+    var rGuide = String((inputRules[i] && inputRules[i].guide) || '').trim();
+    if (rName) {
+      categoryRules.push({ name: rName, guide: rGuide });
+      categoryNames.push(rName);
+    }
+  }
+
+  var aiRulesSource = [];
+  if (Array.isArray(rawAiRules)) {
+    for (var ra = 0; ra < rawAiRules.length; ra++) {
+      var raObj = rawAiRules[ra] || {};
+      var raTitle = String(raObj.title || '').trim();
+      var raInst = String(raObj.instruction || '').trim();
+      if (!raTitle && !raInst) continue;
+      aiRulesSource.push({
+        title: raTitle || ('Aturan #' + (ra + 1)),
+        instruction: raInst,
+        enabled: raObj.enabled !== false
+      });
+    }
+  } else {
+    try {
+      var ssAi = getTargetSpreadsheet_();
+      if (ssAi) {
+        aiRulesSource = readAiRulesFromSheet_(ssAi);
+      }
+    } catch (ignoreAiSheetErr) {}
+    if (!Array.isArray(aiRulesSource) || aiRulesSource.length === 0) {
+      for (var ds = 0; ds < DEFAULT_AI_RULES_SEED_.length; ds++) {
+        aiRulesSource.push({
+          title: DEFAULT_AI_RULES_SEED_[ds][0],
+          instruction: DEFAULT_AI_RULES_SEED_[ds][1],
+          enabled: true
+        });
+      }
+    }
+  }
+
+  var activeAiRules = [];
+  var contextualDateRuleDisabled = false;
+  for (var arIdx = 0; arIdx < aiRulesSource.length; arIdx++) {
+    var curRule = aiRulesSource[arIdx];
+    if (!curRule) continue;
+    if (curRule.enabled === false) {
+      if (/tanggal\s*kontekstual/i.test(String(curRule.title || ''))) {
+        contextualDateRuleDisabled = true;
+      }
+      continue;
+    }
+    if (String(curRule.instruction || '').trim()) {
+      activeAiRules.push(curRule);
+    }
+  }
+
+  var refDate = String(rawRefDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
+    var tzFallback = Session.getScriptTimeZone() || 'Asia/Jakarta';
+    try {
+      var activeSs = getTargetSpreadsheet_();
+      if (activeSs && activeSs.getSpreadsheetTimeZone()) {
+        tzFallback = activeSs.getSpreadsheetTimeZone();
+      }
+    } catch (ignoreTz) {}
+    refDate = Utilities.formatDate(new Date(), tzFallback, 'yyyy-MM-dd');
+  }
+  var yesterdayDate = shiftIsoDateGas_(refDate, -1);
+
+  var rulesLines = [];
+  if (categoryRules.length > 0) {
+    for (var k = 0; k < categoryRules.length; k++) {
+      rulesLines.push((k + 1) + '. "' + categoryRules[k].name + '" — ' + (categoryRules[k].guide || '(umum)'));
+    }
+  } else {
+    rulesLines.push('1. "Lainnya" — pengeluaran umum');
+  }
+
+  return {
+    categoryNames: categoryNames,
+    activeAiRules: activeAiRules,
+    contextualDateRuleDisabled: contextualDateRuleDisabled,
+    refDate: refDate,
+    yesterdayDate: yesterdayDate,
+    rulesLines: rulesLines
+  };
+}
+
+function parseMediaTransactionsCore_(opts) {
+  if (!hasConfiguredAiKey_()) {
+    return {
+      ok: false,
+      error: getMissingOrDisabledAiError_(getAiProviderConfig_())
+    };
+  }
+  var apiKey = getGeminiApiKey();
+  var mediaKind = opts && opts.mediaKind === 'audio' ? 'audio' : 'image';
+  var cleanBase64 = String((opts && opts.base64Data) || '')
+    .replace(/^data:[^;]+;base64,/i, '')
+    .replace(/\s+/g, '');
+  if (!cleanBase64) {
+    return {
+      ok: false,
+      error: mediaKind === 'audio'
+        ? 'Rekaman suara kosong atau gagal dibaca.'
+        : 'Gambar struk/nota tidak boleh kosong.'
+    };
+  }
+  if (cleanBase64.length > 8500000) {
+    return {
+      ok: false,
+      error: mediaKind === 'audio'
+        ? 'Durasi rekaman suara terlalu panjang. Coba rekam maksimal 30-45 detik per kirim.'
+        : 'Ukuran foto terlalu besar. Kompres atau pilih foto dengan ukuran lebih kecil.'
+    };
+  }
+
+  var mimeType = String((opts && opts.mimeType) || '').trim().toLowerCase();
+  if (mediaKind === 'image') {
+    if (!/^image\/(jpeg|jpg|png|webp|gif|heic|heif)$/i.test(mimeType)) {
+      mimeType = 'image/jpeg';
+    } else if (mimeType === 'image/jpg') {
+      mimeType = 'image/jpeg';
+    }
+  } else {
+    if (!/^audio\/[a-z0-9.+-]+$/i.test(mimeType)) {
+      mimeType = 'audio/webm';
+    }
+  }
+
+  var captionText = String((opts && opts.caption) || '').trim().slice(0, 600);
+  var ctx = resolveAiParseRulesAndDates_(opts && opts.categoryRules, opts && opts.referenceDate, opts && opts.aiRules);
+
+  var sysLines = mediaKind === 'image'
+    ? [
+        'Anda adalah OCR & analis keuangan Indonesia. Baca foto struk/nota/kwitansi/bukti transfer lalu ekstrak ke JSON { transcript, transactions }.',
+        'ATURAN BACA STRUK/NOTA:',
+        '- transcript: ringkasan singkat teks penting di struk (nama toko/merchant, tanggal struk jika ada, item utama, total bayar).',
+        '- Untuk 1 struk belanja dari 1 toko dengan kategori yang sama (misal Indomaret/Alfamart/Resto/Kafe), gabungkan menjadi 1 transaksi dengan amount = GRAND TOTAL / Total Bayar akhir (setelah diskon & pajak, BUKAN uang tunai yang dibayarkan atau kembalian).',
+        '- Jika struk berisi item yang jelas berbeda kategori atau catatan tambahan pengguna meminta dipecah, pecah menjadi beberapa transaksi sesuai porsi masing-masing.',
+        '- Jika tanggal tertera jelas di struk, gunakan tanggal tersebut format YYYY-MM-DD; jika tidak terbaca jelas, gunakan ' + ctx.refDate + ' (kecuali catatan pengguna menyebut tanggal lain).',
+        '- Jika gambar bukan struk atau nominal tidak terbaca sama sekali, kembalikan transactions: [].'
+      ]
+    : [
+        'Anda adalah asisten transkripsi & pencatat keuangan Indonesia. Dengarkan rekaman suara pengguna lalu ekstrak ke JSON { transcript, transactions }.',
+        'ATURAN INPUT SUARA:',
+        '- transcript: transkripsi persis apa yang diucapkan pengguna dalam bahasa Indonesia yang rapi.',
+        '- Ekstrak seluruh transaksi yang disebutkan dari ucapan pengguna ("goban"=50000, "cepek"=100000, "seceng"=1000, "rb"/"ribu"=1000, "jt"/"juta"=1000000).',
+        '- Jika audio tidak berisi transaksi/nominal yang jelas, kembalikan transactions: [].'
+      ];
+
+  sysLines.push('FORMAT WAJIB SETIAP OBJEK DALAM "transactions":');
+  sysLines.push('- type: "pengeluaran"|"pemasukan" (default pengeluaran).');
+  sysLines.push('- category: untuk pengeluaran pilih PERSIS 1 nama Kolom A tiap transaksi; pemasukan "".');
+  sysLines.push('- amount: integer IDR bulat > 0.');
+  sysLines.push('- date: YYYY-MM-DD (hari ini = ' + ctx.refDate + ', kemarin = ' + ctx.yesterdayDate + ').');
+  sysLines.push('- description: ringkas & informatif (untuk struk: "Nama Toko - ringkasan item" bila relevan).');
+  sysLines.push('- note: 1 kalimat alasan pemilihan kategori/jenis transaksi dalam bahasa Indonesia.');
+
+  if (ctx.activeAiRules.length > 0) {
+    sysLines.push('ATURAN INPUT TRANSAKSI DARI PENGGUNA (WAJIB DIPATUHI):');
+    for (var aIdx = 0; aIdx < ctx.activeAiRules.length; aIdx++) {
+      sysLines.push((aIdx + 1) + '. [' + ctx.activeAiRules[aIdx].title + '] ' + ctx.activeAiRules[aIdx].instruction);
+    }
+  }
+
+  var promptLines = [
+    'Tanggal hari ini: ' + ctx.refDate + ' (kemarin: ' + ctx.yesterdayDate + ')',
+    'Daftar Kategori Pengeluaran:',
+    ctx.rulesLines.join('\n')
+  ];
+  if (captionText) {
+    promptLines.push('Catatan tambahan pengguna: ' + captionText);
+  }
+  promptLines.push(
+    mediaKind === 'image'
+      ? 'Tolong baca foto struk/nota terlampir dan ekstrak transaksinya.'
+      : 'Tolong dengarkan rekaman suara terlampir, tulis transkripnya, dan ekstrak transaksinya.'
+  );
+
+  var responseSchema = {
+    type: 'OBJECT',
+    properties: {
+      transcript: { type: 'STRING' },
+      transactions: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            type: { type: 'STRING' },
+            date: { type: 'STRING' },
+            description: { type: 'STRING' },
+            category: { type: 'STRING' },
+            amount: { type: 'NUMBER' },
+            note: { type: 'STRING' }
+          },
+          required: ['type', 'date', 'description', 'category', 'amount', 'note']
+        }
+      }
+    },
+    required: ['transactions']
+  };
+
+  var geminiRes = callFastGeminiJson(
+    apiKey,
+    sysLines.join('\n'),
+    [
+      {
+        role: 'user',
+        parts: [
+          { text: promptLines.join('\n\n') },
+          {
+            inlineData: {
+              mimeType: mimeType,
+              data: cleanBase64
+            }
+          }
+        ]
+      }
+    ],
+    responseSchema,
+    2048,
+    false
+  );
+
+  if (!geminiRes.ok) {
+    return { ok: false, error: geminiRes.error };
+  }
+
+  var parsedObj = geminiRes.parsed || {};
+  var rawItems = Array.isArray(parsedObj.transactions) ? parsedObj.transactions : [];
+  var normalized = [];
+  for (var x = 0; x < rawItems.length; x++) {
+    var item = normalizeParsedItem(rawItems[x], ctx.categoryNames, ctx.refDate);
+    if (item) normalized.push(item);
+  }
+
+  var transcriptText = String(parsedObj.transcript || '').trim();
+  if (!ctx.contextualDateRuleDisabled && mediaKind === 'audio' && (transcriptText || captionText)) {
+    normalized = applyContextualDatesGuard_(
+      [transcriptText, captionText].filter(Boolean).join(', '),
+      normalized,
+      ctx.refDate
+    );
+  }
+
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      transcript: transcriptText,
+      error: mediaKind === 'image'
+        ? 'Tidak ditemukan nominal atau detail transaksi yang jelas dari foto struk tersebut. Pastikan foto terang dan tidak blur.'
+        : 'Tidak ditemukan catatan transaksi yang jelas dari rekaman suara tersebut. Coba ucapkan nominal dan itemnya dengan jelas.'
+    };
+  }
+
+  return {
+    ok: true,
+    transactions: normalized,
+    transcript: transcriptText,
+    usedApi: geminiRes.usedApi
+  };
+}
+
+function handleParseReceiptImage(body) {
+  return jsonOutput(parseMediaTransactionsCore_({
+    mediaKind: 'image',
+    base64Data: body.imageBase64,
+    mimeType: body.imageMimeType,
+    caption: body.text || body.caption || '',
+    categoryRules: body.categoryRules,
+    referenceDate: body.referenceDate,
+    aiRules: body.aiRules
+  }));
+}
+
+function handleParseAudioTransactions(body) {
+  return jsonOutput(parseMediaTransactionsCore_({
+    mediaKind: 'audio',
+    base64Data: body.audioBase64,
+    mimeType: body.audioMimeType,
+    caption: body.text || body.caption || '',
+    categoryRules: body.categoryRules,
+    referenceDate: body.referenceDate,
+    aiRules: body.aiRules
+  }));
 }
 
 function sanitizeHexColor_(raw) {
@@ -1565,13 +2790,13 @@ function sanitizeHexColor_(raw) {
 }
 
 function handleCustomizeAppearance_(body) {
-  var apiKey = getGeminiApiKey();
-  if (!apiKey) {
+  if (!hasConfiguredAiKey_()) {
     return jsonOutput({
       ok: false,
-      error: 'GEMINI_API_KEY belum diatur di Apps Script (Project Settings > Script Properties).'
+      error: getMissingOrDisabledAiError_(getAiProviderConfig_())
     });
   }
+  var apiKey = getGeminiApiKey();
 
   var prompt = String(body.prompt || '').trim().slice(0, 1000);
   if (!prompt) {
@@ -1735,7 +2960,10 @@ function cleanSourceModelLabel_(val) {
 
 function formatWebAppendSource_(sourceApi) {
   var clean = cleanSourceModelLabel_(sourceApi);
-  return clean ? 'Berhasil · Web App · AI: ' + clean : 'Berhasil · Web App (Input Manual)';
+  var devTag = _currentWebDeviceLabel ? ' [' + _currentWebDeviceLabel + ']' : '';
+  return clean
+    ? 'Berhasil · Web App' + devTag + ' · AI: ' + clean
+    : 'Berhasil · Web App' + devTag + ' (Input Manual)';
 }
 
 function formatChannelAiSource_(channelName, usedApi) {
@@ -2529,13 +3757,13 @@ function isLikelyQuestion_(text) {
 }
 
 function answerTelegramDataQuestion_(ss, questionText) {
-  var apiKey = getGeminiApiKey();
-  if (!apiKey) {
+  if (!hasConfiguredAiKey_()) {
     return {
       ok: false,
-      error: 'GEMINI_API_KEY belum diatur di Script Properties.'
+      error: getMissingOrDisabledAiError_(getAiProviderConfig_())
     };
   }
+  var apiKey = getGeminiApiKey();
 
   var todayIso = getTzNowIso_(ss, 0);
   var yestIso = getTzNowIso_(ss, -1);
@@ -3487,7 +4715,33 @@ function handleTelegramUpdate_(update, e, isPolling) {
   }
 
   var rawText = String(msg.text || msg.caption || '').trim();
-  if (!rawText) {
+  var tgMediaInfo = null;
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    var bestPhoto = msg.photo[msg.photo.length - 1];
+    if (bestPhoto && bestPhoto.file_id) {
+      tgMediaInfo = { kind: 'image', fileId: bestPhoto.file_id, mimeType: 'image/jpeg' };
+    }
+  } else if (msg.document && msg.document.file_id && /^image\//i.test(String(msg.document.mime_type || ''))) {
+    tgMediaInfo = {
+      kind: 'image',
+      fileId: msg.document.file_id,
+      mimeType: String(msg.document.mime_type || 'image/jpeg')
+    };
+  } else if (msg.voice && msg.voice.file_id) {
+    tgMediaInfo = {
+      kind: 'audio',
+      fileId: msg.voice.file_id,
+      mimeType: String(msg.voice.mime_type || 'audio/ogg')
+    };
+  } else if (msg.audio && msg.audio.file_id) {
+    tgMediaInfo = {
+      kind: 'audio',
+      fileId: msg.audio.file_id,
+      mimeType: String(msg.audio.mime_type || 'audio/mpeg')
+    };
+  }
+
+  if (!rawText && !tgMediaInfo) {
     var menuEmpty = buildTelegramMainMenuPayload_();
     sendTelegramMessage_(botToken, chatId, menuEmpty.text, menuEmpty.replyMarkup);
     return;
@@ -3503,6 +4757,87 @@ function handleTelegramUpdate_(update, e, isPolling) {
     return;
   }
   ensureRequiredSheetsAndColumns_(ss);
+
+  if (tgMediaInfo) {
+    clearTelegramChatState_(chatId);
+    var mediaWaitMsg = sendTelegramMessage_(
+      botToken,
+      chatId,
+      tgMediaInfo.kind === 'image'
+        ? '⏳ <i>Membaca struk / nota dengan AI...</i>'
+        : '⏳ <i>Mendengarkan & menganalisa pesan suara dengan AI...</i>'
+    );
+    var mediaWaitId = mediaWaitMsg && mediaWaitMsg.ok && mediaWaitMsg.result ? mediaWaitMsg.result.message_id : null;
+    try {
+      var tgFileRes = callTelegramApi_(botToken, 'getFile', { file_id: tgMediaInfo.fileId });
+      var tgFilePath = tgFileRes && tgFileRes.ok && tgFileRes.result && tgFileRes.result.file_path
+        ? String(tgFileRes.result.file_path)
+        : '';
+      if (!tgFilePath) {
+        throw new Error((tgFileRes && tgFileRes.error) || 'Gagal mengunduh berkas dari Telegram.');
+      }
+      var dlRes = UrlFetchApp.fetch('https://api.telegram.org/file/bot' + botToken + '/' + tgFilePath, {
+        muteHttpExceptions: true
+      });
+      if (dlRes.getResponseCode() < 200 || dlRes.getResponseCode() >= 300) {
+        throw new Error('Gagal mengunduh file media Telegram (' + dlRes.getResponseCode() + ').');
+      }
+      var mediaBlob = dlRes.getBlob();
+      var mediaBase64 = Utilities.base64Encode(mediaBlob.getBytes());
+      var mediaRefDate = getTzNowIso_(ss, 0);
+      var mediaRules = readCategoryRulesFromSheet_(ss);
+      var mediaAiRules = readAiRulesFromSheet_(ss);
+      var mediaParseRes = parseMediaTransactionsCore_({
+        mediaKind: tgMediaInfo.kind,
+        base64Data: mediaBase64,
+        mimeType: tgMediaInfo.mimeType || mediaBlob.getContentType(),
+        caption: rawText,
+        categoryRules: mediaRules,
+        referenceDate: mediaRefDate,
+        aiRules: mediaAiRules
+      });
+      if (!mediaParseRes.ok) {
+        renderInteractivePayload_(botToken, chatId, mediaWaitId, {
+          text: '⚠️ <b>Gagal Memproses ' + (tgMediaInfo.kind === 'image' ? 'Foto Struk' : 'Pesan Suara') + '</b>\n\n' +
+            escapeTelegramHtml_(mediaParseRes.error || 'Terjadi kesalahan.'),
+          replyMarkup: {
+            inline_keyboard: [[{ text: '📊 Ringkasan', callback_data: 'm_sum:today' }, { text: '🏠 Menu', callback_data: 'm_home' }]]
+          }
+        });
+        return;
+      }
+      var mediaDraftId = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+      var mediaDraftItems = [];
+      for (var mdi = 0; mdi < mediaParseRes.transactions.length; mdi++) {
+        var mSrc = mediaParseRes.transactions[mdi];
+        mediaDraftItems.push({
+          type: mSrc.type,
+          date: mSrc.date,
+          description: mSrc.description,
+          category: mSrc.category,
+          amount: mSrc.amount,
+          note: mSrc.note || '',
+          aiOriginalCategory: mSrc.type === 'pengeluaran' ? (mSrc.category || '') : ''
+        });
+      }
+      var mediaDraftPayload = {
+        chatId: chatId,
+        createdAt: Date.now(),
+        usedApi: mediaParseRes.usedApi || '',
+        sourceText: mediaParseRes.transcript || rawText || (tgMediaInfo.kind === 'image' ? 'Foto Struk' : 'Pesan Suara'),
+        items: mediaDraftItems
+      };
+      CacheService.getScriptCache().put('TG_DRAFT_' + mediaDraftId, JSON.stringify(mediaDraftPayload), 900);
+      var mediaPreviewObj = buildDraftPreviewPayload_(mediaDraftId, mediaDraftPayload);
+      renderInteractivePayload_(botToken, chatId, mediaWaitId, mediaPreviewObj);
+    } catch (tgMediaErr) {
+      renderInteractivePayload_(botToken, chatId, mediaWaitId, {
+        text: '⚠️ <b>Gagal Mengambil Media</b>\n\n' + escapeTelegramHtml_(String((tgMediaErr && tgMediaErr.message) || tgMediaErr)),
+        replyMarkup: { inline_keyboard: [[{ text: '🏠 Menu', callback_data: 'm_home' }]] }
+      });
+    }
+    return;
+  }
 
   var cmdMatch = rawText.match(/^\/([a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]*))?$/);
   var noteToParse = rawText;
@@ -3615,7 +4950,8 @@ function handleTelegramUpdate_(update, e, isPolling) {
 
   var refDate = getTzNowIso_(ss, 0);
   var rules = readCategoryRulesFromSheet_(ss);
-  var parseRes = parseTransactionsCore_(noteToParse, rules, refDate);
+  var aiRules = readAiRulesFromSheet_(ss);
+  var parseRes = parseTransactionsCore_(noteToParse, rules, refDate, aiRules);
 
   if (!parseRes.ok) {
     var errHtml = '⚠️ <b>Gagal Menganalisa Catatan</b>\n\n' + escapeTelegramHtml_(parseRes.error || 'Terjadi kesalahan.') +
@@ -3844,7 +5180,8 @@ function aktifkanWebhookTelegram() {
 function cekStatusTelegram() {
   invalidateScriptPropsCache();
   var botToken = getTelegramBotToken_();
-  var geminiKey = getGeminiApiKey();
+  var aiCfg = getAiProviderConfig_();
+  var groqKeys = aiCfg.groqKeys;
   var allowedIds = getAllowedTelegramChatIds_();
   var triggers = ScriptApp.getProjectTriggers();
   var pollingCount = 0;
@@ -3853,7 +5190,8 @@ function cekStatusTelegram() {
       pollingCount += 1;
     }
   }
-  Logger.log('GEMINI_API_KEY terpasang: ' + (geminiKey ? 'YA (' + geminiKey.slice(0, 6) + '...)' : 'TIDAK'));
+  Logger.log('GEMINI_API_KEY terpasang: ' + (aiCfg.geminiKey ? 'YA (' + aiCfg.geminiKey.slice(0, 6) + '...)' : 'TIDAK') + ' | Status: ' + (aiCfg.geminiEnabled ? 'ON' : 'OFF'));
+  Logger.log('GROQ_API_KEY terpasang: ' + (groqKeys.length > 0 ? 'YA (' + groqKeys.length + ' key)' : 'TIDAK') + ' | Status: ' + (aiCfg.groqEnabled ? 'ON' : 'OFF'));
   Logger.log('TELEGRAM_ALLOWED_CHAT_ID: ' + (allowedIds.length > 0 ? allowedIds.join(', ') : '(kosong)'));
   Logger.log('Trigger Polling Telegram aktif: ' + (pollingCount > 0 ? 'YA (' + pollingCount + ' trigger)' : 'TIDAK'));
   if (!botToken) {
@@ -4151,10 +5489,12 @@ function handleRestoreFromLog_(ss, body) {
 
 function doPost(e) {
   invalidateScriptPropsCache();
+  _currentWebDeviceLabel = '';
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
 
     if (body && typeof body === 'object' && !body.action && (body.message || body.callback_query)) {
+      _currentWebDeviceLabel = '';
       try {
         handleTelegramUpdate_(body, e);
       } catch (tgErr) {
@@ -4177,6 +5517,8 @@ function doPost(e) {
       }
       return jsonOutput({ ok: true });
     }
+
+    _currentWebDeviceLabel = cleanWebDeviceLabel_(body && body.deviceLabel);
 
     if (body.action === 'getAuthStatus') {
       var authDisabledNow = isAuthDisabled_();
@@ -4234,6 +5576,239 @@ function doPost(e) {
         ok: true,
         revision: computeDataRevision_(getTargetSpreadsheet_())
       });
+    }
+
+    if (body.action === 'getAiProviderSettings') {
+      var aiGetSummary = getAiProviderSummary_();
+      aiGetSummary.ok = true;
+      return jsonOutput(aiGetSummary);
+    }
+
+    if (body.action === 'updateAiProviderSettings') {
+      var prevAiCfg = getAiProviderConfig_();
+      var nextGeminiEnabled = body.geminiEnabled !== undefined
+        ? Boolean(body.geminiEnabled)
+        : prevAiCfg.geminiEnabled;
+      var nextGroqEnabled = body.groqEnabled !== undefined
+        ? Boolean(body.groqEnabled)
+        : prevAiCfg.groqEnabled;
+
+      var aiProps = PropertiesService.getScriptProperties();
+      aiProps.setProperty('AI_GEMINI_ENABLED', nextGeminiEnabled ? 'true' : 'false');
+      aiProps.setProperty('AI_GROQ_ENABLED', nextGroqEnabled ? 'true' : 'false');
+      invalidateScriptPropsCache();
+
+      if (prevAiCfg.geminiEnabled !== nextGeminiEnabled || prevAiCfg.groqEnabled !== nextGroqEnabled) {
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
+          action: 'Pengaturan AI',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (AI_GEMINI_ENABLED / AI_GROQ_ENABLED)',
+          previousData: 'Gemini AI: ' + (prevAiCfg.geminiEnabled ? 'ON' : 'OFF') + ' | Groq AI: ' + (prevAiCfg.groqEnabled ? 'ON' : 'OFF'),
+          newData: 'Gemini AI: ' + (nextGeminiEnabled ? 'ON' : 'OFF') + ' | Groq AI: ' + (nextGroqEnabled ? 'ON' : 'OFF'),
+          summary: 'Mengubah status mesin AI (Web App & Bot Telegram): Gemini ' + (nextGeminiEnabled ? 'ON' : 'OFF') + ', Groq ' + (nextGroqEnabled ? 'ON' : 'OFF')
+        }]);
+      }
+
+      var aiUpdSummary = getAiProviderSummary_();
+      aiUpdSummary.ok = true;
+      return jsonOutput(aiUpdSummary);
+    }
+
+    if (body.action === 'getNotificationSettings') {
+      var notifGetSummary = getNotificationSettingsSummary_();
+      notifGetSummary.ok = true;
+      return jsonOutput(notifGetSummary);
+    }
+
+    if (body.action === 'updateNotificationSettings') {
+      var prevTgNotifEnabled = isTelegramWebNotifEnabled_();
+      var nextTgNotifEnabled = body.telegramWebNotifEnabled !== undefined
+        ? Boolean(body.telegramWebNotifEnabled)
+        : prevTgNotifEnabled;
+
+      var notifProps = PropertiesService.getScriptProperties();
+      notifProps.setProperty('TELEGRAM_WEB_NOTIF_ENABLED', nextTgNotifEnabled ? 'true' : 'false');
+      invalidateScriptPropsCache();
+
+      if (prevTgNotifEnabled !== nextTgNotifEnabled) {
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
+          action: 'Pengaturan Notifikasi',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (TELEGRAM_WEB_NOTIF_ENABLED)',
+          previousData: 'Notifikasi Bot Telegram: ' + (prevTgNotifEnabled ? 'ON' : 'OFF'),
+          newData: 'Notifikasi Bot Telegram: ' + (nextTgNotifEnabled ? 'ON' : 'OFF'),
+          summary: 'Mengubah notifikasi perubahan Web App ke Bot Telegram menjadi ' + (nextTgNotifEnabled ? 'ON' : 'OFF')
+        }]);
+      }
+
+      var notifUpdSummary = getNotificationSettingsSummary_();
+      notifUpdSummary.ok = true;
+      return jsonOutput(notifUpdSummary);
+    }
+
+    if (body.action === 'updateAiApiKeys') {
+      var prevKeyCfg = getAiProviderConfig_();
+      var keyProps = PropertiesService.getScriptProperties();
+      var keyLogs = [];
+
+      if (body.clearGeminiKey === true) {
+        keyProps.deleteProperty('GEMINI_API_KEY');
+        keyProps.deleteProperty('FASTEST_GEMINI_V6_ID');
+        keyProps.deleteProperty('FASTEST_GEMINI_V6_TAG');
+        keyLogs.push('GEMINI_API_KEY dihapus');
+      } else if (body.geminiApiKey !== undefined) {
+        var newGeminiKey = String(body.geminiApiKey || '').trim();
+        if (!newGeminiKey || newGeminiKey.length < 10 || /[\r\n]/.test(newGeminiKey)) {
+          return jsonOutput({
+            ok: false,
+            error: 'Format GEMINI_API_KEY tidak valid. Pastikan Anda menyalin API key lengkap tanpa baris baru.'
+          });
+        }
+        keyProps.setProperty('GEMINI_API_KEY', newGeminiKey);
+        keyProps.deleteProperty('FASTEST_GEMINI_V6_ID');
+        keyProps.deleteProperty('FASTEST_GEMINI_V6_TAG');
+        keyLogs.push('GEMINI_API_KEY diperbarui (' + maskSecretHint_(newGeminiKey) + ')');
+      }
+
+      if (body.clearGroqKey === true) {
+        keyProps.deleteProperty('GROQ_API_KEY');
+        keyProps.deleteProperty('GROQ_API_KEY_2');
+        keyProps.deleteProperty('GROQ_API_KEY_BACKUP');
+        keyLogs.push('GROQ_API_KEY dihapus');
+      } else if (body.groqApiKey !== undefined) {
+        var parsedGroqList = parseKeyListProp_(body.groqApiKey);
+        if (parsedGroqList.length === 0) {
+          return jsonOutput({
+            ok: false,
+            error: 'GROQ_API_KEY tidak boleh kosong. Masukkan minimal 1 API key Groq.'
+          });
+        }
+        for (var gk = 0; gk < parsedGroqList.length; gk++) {
+          if (parsedGroqList[gk].length < 10) {
+            return jsonOutput({
+              ok: false,
+              error: 'Format GROQ_API_KEY tidak valid. Pastikan Anda menyalin API key Groq lengkap.'
+            });
+          }
+        }
+        keyProps.setProperty('GROQ_API_KEY', parsedGroqList.join(', '));
+        keyProps.deleteProperty('GROQ_API_KEY_2');
+        keyProps.deleteProperty('GROQ_API_KEY_BACKUP');
+        keyLogs.push(
+          'GROQ_API_KEY diperbarui (' +
+            parsedGroqList.length +
+            ' key: ' +
+            maskSecretHint_(parsedGroqList[0]) +
+            ')'
+        );
+      }
+
+      invalidateScriptPropsCache();
+
+      if (keyLogs.length > 0) {
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
+          action: 'Pengaturan API Key',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (API Key AI)',
+          previousData:
+            'Gemini: ' + (prevKeyCfg.geminiConfigured ? maskSecretHint_(prevKeyCfg.geminiKey) : '(kosong)') +
+            ' | Groq: ' + (prevKeyCfg.groqConfigured ? prevKeyCfg.groqKeyCount + ' key' : '(kosong)'),
+          newData: keyLogs.join(' | '),
+          summary: keyLogs.join('; ')
+        }]);
+      }
+
+      var afterKeySummary = getAiProviderSummary_();
+      afterKeySummary.ok = true;
+      return jsonOutput(afterKeySummary);
+    }
+
+    if (body.action === 'getTelegramSettings') {
+      var tgGetSummary = getTelegramSettingsSummary_();
+      tgGetSummary.ok = true;
+      return jsonOutput(tgGetSummary);
+    }
+
+    if (body.action === 'updateTelegramSettings') {
+      var prevTgToken = getTelegramBotToken_();
+      var prevTgChats = getAllowedTelegramChatIds_().join(', ');
+      var tgProps = PropertiesService.getScriptProperties();
+      var tgLogs = [];
+      var verifiedBotUsername = '';
+
+      if (body.clearTelegramBotToken === true) {
+        tgProps.deleteProperty('TELEGRAM_BOT_TOKEN');
+        tgLogs.push('TELEGRAM_BOT_TOKEN dihapus');
+      } else if (body.telegramBotToken !== undefined) {
+        var newTgToken = String(body.telegramBotToken || '').trim();
+        if (!/^\d{5,15}:[A-Za-z0-9_-]{20,}$/.test(newTgToken)) {
+          return jsonOutput({
+            ok: false,
+            error: 'Format Token Bot Telegram tidak valid. Token dari @BotFather biasanya berbentuk angka:huruf (contoh: 123456789:AAH...).'
+          });
+        }
+        var verifyMe = callTelegramApi_(newTgToken, 'getMe', {});
+        if (!verifyMe.ok) {
+          return jsonOutput({
+            ok: false,
+            error: 'Token Bot Telegram ditolak oleh server Telegram: ' + (verifyMe.error || 'Token tidak valid')
+          });
+        }
+        verifiedBotUsername = verifyMe.result && verifyMe.result.username
+          ? '@' + String(verifyMe.result.username)
+          : '';
+        tgProps.setProperty('TELEGRAM_BOT_TOKEN', newTgToken);
+        try {
+          registerTelegramCommands_(newTgToken);
+        } catch (ignoreCmdErr) {}
+        tgLogs.push(
+          'TELEGRAM_BOT_TOKEN diperbarui (' +
+            maskSecretHint_(newTgToken) +
+            (verifiedBotUsername ? ' · ' + verifiedBotUsername : '') +
+            ')'
+        );
+      }
+
+      if (body.telegramAllowedChatIds !== undefined) {
+        var parsedChatIds = parseKeyListProp_(body.telegramAllowedChatIds);
+        for (var ci = 0; ci < parsedChatIds.length; ci++) {
+          if (!/^-?\d{4,20}$/.test(parsedChatIds[ci])) {
+            return jsonOutput({
+              ok: false,
+              error: 'Chat ID Telegram tidak valid ("' + parsedChatIds[ci] + '"). Chat ID harus berupa angka (boleh diawali tanda - untuk grup), pisahkan dengan koma jika lebih dari satu.'
+            });
+          }
+        }
+        if (parsedChatIds.length === 0) {
+          tgProps.deleteProperty('TELEGRAM_ALLOWED_CHAT_ID');
+          tgLogs.push('TELEGRAM_ALLOWED_CHAT_ID dikosongkan');
+        } else {
+          tgProps.setProperty('TELEGRAM_ALLOWED_CHAT_ID', parsedChatIds.join(', '));
+          tgLogs.push('TELEGRAM_ALLOWED_CHAT_ID diatur (' + parsedChatIds.length + ' chat)');
+        }
+      }
+
+      invalidateScriptPropsCache();
+
+      if (tgLogs.length > 0) {
+        appendLogDataEntries(getTargetSpreadsheet_(), [{
+          action: 'Pengaturan Telegram',
+          sheetTarget: 'Pengaturan Sistem',
+          rowTarget: 'Script Properties (Bot Telegram)',
+          previousData:
+            'Token: ' + (prevTgToken ? maskSecretHint_(prevTgToken) : '(kosong)') +
+            ' | Chat ID: ' + (prevTgChats || '(kosong)'),
+          newData: tgLogs.join(' | '),
+          summary: tgLogs.join('; ')
+        }]);
+      }
+
+      var tgUpdSummary = getTelegramSettingsSummary_();
+      tgUpdSummary.ok = true;
+      if (verifiedBotUsername) {
+        tgUpdSummary.botUsername = verifiedBotUsername;
+      }
+      return jsonOutput(tgUpdSummary);
     }
 
     if (body.action === 'verifySettingsPassword') {
@@ -4653,11 +6228,174 @@ function doPost(e) {
         spreadsheetId: '',
         hasCustomSpreadsheetTarget: Boolean(getScriptPropsMap()['TARGET_SPREADSHEET_ID']),
         categoryRows: readSheetDisplayRows(ssRead, 'KATEGORI', 2),
+        aiRuleRows: readSheetDisplayRows(ssRead, AI_RULE_SHEET_NAME, 3),
         expenseRows: readSheetDisplayRows(ssRead, 'input PENGELUARAN', 4),
         incomeRows: readSheetDisplayRows(ssRead, 'input PEMASUKAN', 3),
         logRows: readTopSheetDisplayRows(ssRead, LOG_SHEET_NAME, LOG_DATA_HEADERS.length, 201),
         categoryIcons: getCategoryIconsMap()
       });
+    }
+
+    if (
+      body.action === 'addAiRule' ||
+      body.action === 'updateAiRule' ||
+      body.action === 'deleteAiRule' ||
+      body.action === 'resetAiRules'
+    ) {
+      var aiRuleLock = LockService.getScriptLock();
+      try {
+        aiRuleLock.waitLock(8000);
+      } catch (eAiLock) {
+        return jsonOutput({
+          ok: false,
+          busy: true,
+          error: 'Server sedang sibuk memproses perubahan lain. Silakan coba lagi sebentar.'
+        });
+      }
+      try {
+        var ssRule = getTargetSpreadsheet_();
+        ensureRequiredSheetsAndColumns_(ssRule);
+        var ruleSheet = findSheet(ssRule, body.sheetTitle || AI_RULE_SHEET_NAME);
+        if (!ruleSheet) {
+          return jsonOutput({ ok: false, error: 'Sheet ATURAN_AI tidak ditemukan.' });
+        }
+
+        if (body.action === 'resetAiRules') {
+          var lastRuleReset = ruleSheet.getLastRow();
+          var prevCountReset = lastRuleReset > 1 ? lastRuleReset - 1 : 0;
+          if (lastRuleReset > 1) {
+            ruleSheet.deleteRows(2, lastRuleReset - 1);
+          }
+          ruleSheet.getRange(1, 1, 1, 3).setValues([['judul aturan', 'isi aturan', 'aktif']]);
+          ruleSheet.getRange(2, 1, DEFAULT_AI_RULES_SEED_.length, 3).setValues(DEFAULT_AI_RULES_SEED_);
+          appendLogDataEntries(ssRule, [{
+            action: 'Reset Aturan AI',
+            sheetTarget: ruleSheet.getName(),
+            rowTarget: DEFAULT_AI_RULES_SEED_.length + ' aturan bawaan',
+            previousData: prevCountReset + ' aturan sebelumnya',
+            newData: DEFAULT_AI_RULES_SEED_.length + ' aturan bawaan aktif',
+            summary: 'Mengembalikan daftar aturan AI ke setelan bawaan (' + DEFAULT_AI_RULES_SEED_.length + ' aturan)'
+          }]);
+          return jsonOutput({ ok: true, count: DEFAULT_AI_RULES_SEED_.length });
+        }
+
+        if (body.action === 'addAiRule') {
+          var newRuleTitle = String(body.title || '').trim();
+          var newRuleInst = String(body.instruction || '').trim();
+          var newRuleEnabled = body.enabled !== false;
+          if (!newRuleTitle || newRuleTitle.length > 80) {
+            return jsonOutput({ ok: false, error: 'Judul aturan wajib diisi (maksimal 80 karakter).' });
+          }
+          if (!newRuleInst || newRuleInst.length > 500) {
+            return jsonOutput({ ok: false, error: 'Isi instruksi aturan wajib diisi (maksimal 500 karakter).' });
+          }
+          var lastRuleAdd = ruleSheet.getLastRow();
+          var existingRuleColA = lastRuleAdd > 0 ? ruleSheet.getRange(1, 1, lastRuleAdd, 1).getDisplayValues() : [];
+          var lastNonEmptyRuleRow = 0;
+          for (var raIdx = 0; raIdx < existingRuleColA.length; raIdx++) {
+            var rCell = String(existingRuleColA[raIdx][0] || '').trim();
+            if (rCell !== '') {
+              lastNonEmptyRuleRow = raIdx + 1;
+              var rNorm = rCell.toLowerCase();
+              if (!(raIdx === 0 && (rNorm === 'judul aturan' || rNorm === 'aturan')) && rNorm === newRuleTitle.toLowerCase()) {
+                return jsonOutput({ ok: false, error: 'Aturan dengan judul "' + rCell + '" sudah ada.' });
+              }
+            }
+          }
+          if (lastNonEmptyRuleRow === 0) {
+            ruleSheet.getRange(1, 1, 1, 3).setValues([['judul aturan', 'isi aturan', 'aktif']]);
+            lastNonEmptyRuleRow = 1;
+          }
+          var insertRuleRow = lastNonEmptyRuleRow + 1;
+          var enabledLabelAdd = newRuleEnabled ? 'AKTIF' : 'NONAKTIF';
+          ruleSheet.getRange(insertRuleRow, 1, 1, 3).setValues([[newRuleTitle, newRuleInst, enabledLabelAdd]]);
+          appendLogDataEntries(ssRule, [{
+            action: 'Tambah Aturan AI',
+            sheetTarget: ruleSheet.getName(),
+            rowTarget: 'Baris ' + insertRuleRow,
+            previousData: '(data baru)',
+            newData: 'Aturan: ' + newRuleTitle + ' [' + enabledLabelAdd + '] | Isi: ' + newRuleInst,
+            summary: 'Menambah aturan AI baru "' + newRuleTitle + '" (' + enabledLabelAdd + ')'
+          }]);
+          return jsonOutput({ ok: true, rowIndex: insertRuleRow });
+        }
+
+        var lastRuleUpd = ruleSheet.getLastRow();
+        if (lastRuleUpd < 1) {
+          return jsonOutput({ ok: false, error: 'Data aturan AI belum tersedia di sheet ATURAN_AI.' });
+        }
+        var ruleCols = ruleSheet.getRange(1, 1, lastRuleUpd, 3).getDisplayValues();
+        var oldRuleTitle = String(body.oldTitle || body.title || '').trim();
+        var reqRuleRow = Number(body.rowIndex);
+        var targetRuleRow = 0;
+        if (isFinite(reqRuleRow) && reqRuleRow >= 2 && reqRuleRow <= lastRuleUpd) {
+          var rowTitleAtReq = String(ruleCols[reqRuleRow - 1][0] || '').trim();
+          if (!oldRuleTitle || rowTitleAtReq.toLowerCase() === oldRuleTitle.toLowerCase()) {
+            targetRuleRow = reqRuleRow;
+          }
+        }
+        if (targetRuleRow === 0 && oldRuleTitle) {
+          for (var rfIdx = 1; rfIdx < ruleCols.length; rfIdx++) {
+            var candR = String(ruleCols[rfIdx][0] || '').trim();
+            if (candR && candR.toLowerCase() === oldRuleTitle.toLowerCase()) {
+              targetRuleRow = rfIdx + 1;
+              break;
+            }
+          }
+        }
+        if (targetRuleRow === 0) {
+          return jsonOutput({ ok: false, error: 'Aturan AI "' + oldRuleTitle + '" tidak ditemukan di sheet ATURAN_AI.' });
+        }
+
+        var prevRuleTitle = String(ruleCols[targetRuleRow - 1][0] || '').trim();
+        var prevRuleInst = String(ruleCols[targetRuleRow - 1][1] || '').trim();
+        var prevRuleEnabledLabel = parseAiRuleEnabledCell_(ruleCols[targetRuleRow - 1][2]) ? 'AKTIF' : 'NONAKTIF';
+
+        if (body.action === 'deleteAiRule') {
+          ruleSheet.deleteRow(targetRuleRow);
+          appendLogDataEntries(ssRule, [{
+            action: 'Hapus Aturan AI',
+            sheetTarget: ruleSheet.getName(),
+            rowTarget: 'Baris ' + targetRuleRow,
+            previousData: 'Aturan: ' + prevRuleTitle + ' [' + prevRuleEnabledLabel + '] | Isi: ' + prevRuleInst,
+            newData: '(dihapus)',
+            summary: 'Menghapus aturan AI "' + prevRuleTitle + '"'
+          }]);
+          return jsonOutput({ ok: true });
+        }
+
+        var updRuleTitle = String(body.title || '').trim();
+        var updRuleInst = String(body.instruction || '').trim();
+        var updRuleEnabled = body.enabled !== false;
+        if (!updRuleTitle || updRuleTitle.length > 80) {
+          return jsonOutput({ ok: false, error: 'Judul aturan wajib diisi (maksimal 80 karakter).' });
+        }
+        if (!updRuleInst || updRuleInst.length > 500) {
+          return jsonOutput({ ok: false, error: 'Isi instruksi aturan wajib diisi (maksimal 500 karakter).' });
+        }
+        for (var rdIdx = 0; rdIdx < ruleCols.length; rdIdx++) {
+          if (rdIdx + 1 === targetRuleRow) continue;
+          var otherRuleTitle = String(ruleCols[rdIdx][0] || '').trim();
+          var otherRuleNorm = otherRuleTitle.toLowerCase();
+          if (rdIdx === 0 && (otherRuleNorm === 'judul aturan' || otherRuleNorm === 'aturan')) continue;
+          if (otherRuleTitle && otherRuleNorm === updRuleTitle.toLowerCase()) {
+            return jsonOutput({ ok: false, error: 'Judul aturan "' + otherRuleTitle + '" sudah digunakan di baris lain.' });
+          }
+        }
+        var nextRuleEnabledLabel = updRuleEnabled ? 'AKTIF' : 'NONAKTIF';
+        ruleSheet.getRange(targetRuleRow, 1, 1, 3).setValues([[updRuleTitle, updRuleInst, nextRuleEnabledLabel]]);
+        appendLogDataEntries(ssRule, [{
+          action: 'Edit Aturan AI',
+          sheetTarget: ruleSheet.getName(),
+          rowTarget: 'Baris ' + targetRuleRow,
+          previousData: 'Aturan: ' + prevRuleTitle + ' [' + prevRuleEnabledLabel + '] | Isi: ' + prevRuleInst,
+          newData: 'Aturan: ' + updRuleTitle + ' [' + nextRuleEnabledLabel + '] | Isi: ' + updRuleInst,
+          summary: 'Memperbarui aturan AI "' + updRuleTitle + '" (' + nextRuleEnabledLabel + ')'
+        }]);
+        return jsonOutput({ ok: true, rowIndex: targetRuleRow });
+      } finally {
+        aiRuleLock.releaseLock();
+      }
     }
 
     if (body.action === 'addCategory' || body.action === 'updateCategoryIcon' || body.action === 'updateCategory' || body.action === 'appendCategoryKeywords') {
@@ -4881,6 +6619,14 @@ function doPost(e) {
 
     if (body.action === 'parseTransactions') {
       return handleParseTransactions(body);
+    }
+
+    if (body.action === 'parseReceiptImage') {
+      return handleParseReceiptImage(body);
+    }
+
+    if (body.action === 'parseAudioTransactions') {
+      return handleParseAudioTransactions(body);
     }
 
     if (body.action === 'customizeAppearance') {

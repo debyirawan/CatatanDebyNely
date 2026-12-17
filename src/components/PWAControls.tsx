@@ -30,7 +30,7 @@ export const OfflineIndicator: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed top-3 left-1/2 -translate-x-1/2 z-[70] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-900 text-amber-50 text-xs font-semibold shadow-lg border border-amber-700"
+      className="fixed top-safe-3 left-1/2 -translate-x-1/2 z-[70] inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-900 text-amber-50 text-xs font-semibold shadow-lg border border-amber-700"
     >
       <WifiOff className="w-3.5 h-3.5 shrink-0" />
       <span>Mode Offline · Perubahan menunggu koneksi</span>

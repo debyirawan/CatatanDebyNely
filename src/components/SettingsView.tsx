@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  Bell,
   Bot,
   Brush,
   Check,
   CheckCircle2,
   Clock,
+  Cpu,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -24,24 +26,41 @@ import {
   Send,
   ShieldCheck,
   ShieldOff,
+  Smartphone,
   Sparkles,
   Table2,
   Tag,
+  Trash2,
   Type,
   Unlock,
   X,
 } from 'lucide-react';
-import { BootstrapPayload, CategoryRule, DataLogEntry } from '../types/finance';
 import {
+  AiInputRule,
+  BootstrapPayload,
+  CategoryRule,
+  DataLogEntry,
+} from '../types/finance';
+import {
+  AiProviderSettings,
   AuthSetupPasswordRequiredError,
   changePasswordInAppsScript,
   checkSettingsLockStatus,
+  fetchAiProviderSettings,
+  fetchNotificationSettings,
+  fetchTelegramSettings,
+  NotificationSettings,
   saveSettingsPassword,
   SettingsLockSetupPasswordRequiredError,
   SettingsLockStatus,
+  TelegramSettings,
+  updateAiApiKeys,
+  updateAiProviderSettings,
   updateAuthModeInAppsScript,
+  updateNotificationSettings,
   updateSessionDurationInAppsScript,
   updateSettingsLockModeInAppsScript,
+  updateTelegramSettings,
   verifySettingsEntryPassword,
 } from '../lib/authSession';
 import {
@@ -80,8 +99,27 @@ import {
 } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
 import { BrandAvatar } from './ThemeSettingsModal';
+import {
+  getDeviceDisplayLabel,
+  getOrCreateDeviceId,
+  getSavedCustomDeviceName,
+  isBrowserNotifEnabled,
+  isMultiDeviceNotifEnabled,
+  saveCustomDeviceName,
+  setBrowserNotifEnabled,
+  setMultiDeviceNotifEnabled,
+} from '../lib/deviceIdentity';
 
-export type SettingsSubTab = 'kategori' | 'tampilan' | 'keamanan' | 'sheet';
+export type SettingsSubTab =
+  | 'kategori'
+  | 'aturan_ai'
+  | 'mesin_ai'
+  | 'telegram'
+  | 'tampilan'
+  | 'notifikasi'
+  | 'keamanan'
+  | 'sheet'
+  | 'log';
 
 type LogFilterKey =
   | 'all'
@@ -181,7 +219,21 @@ interface SettingsViewProps {
   onSpreadsheetReconfigured?: () => Promise<void> | void;
   onAddCategory: () => void;
   onEditCategory: (rule: CategoryRule) => void;
+  onAddAiRule: () => void;
+  onEditAiRule: (rule: AiInputRule) => void;
+  onToggleAiRule: (rule: AiInputRule, enabled: boolean) => Promise<void>;
+  onDeleteAiRule: (rule: AiInputRule) => Promise<void>;
+  onResetAiRules: () => Promise<void>;
   onRestoreLog: (entry: DataLogEntry) => Promise<void>;
+  requestedSubTab?: SettingsSubTab | null;
+  onRequestedSubTabHandled?: () => void;
+  multiNotifEnabled?: boolean;
+  browserNotifEnabled?: boolean;
+  onDevicePrefsChanged?: (prefs: {
+    deviceLabel: string;
+    multiNotifEnabled: boolean;
+    browserNotifEnabled: boolean;
+  }) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -204,13 +256,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSpreadsheetReconfigured,
   onAddCategory,
   onEditCategory,
+  onAddAiRule,
+  onEditAiRule,
+  onToggleAiRule,
+  onDeleteAiRule,
+  onResetAiRules,
   onRestoreLog,
+  requestedSubTab,
+  onRequestedSubTabHandled,
+  multiNotifEnabled,
+  browserNotifEnabled,
+  onDevicePrefsChanged,
 }) => {
   const accent = ACCENT_THEMES[settings.accentKey];
   const surface = SURFACE_THEMES[settings.surfaceKey];
   const cardClass = surface.cardBgClass;
 
-  const [activeTab, setActiveTab] = useState<SettingsSubTab>('kategori');
+  const [activeTab, setActiveTab] = useState<SettingsSubTab>(
+    requestedSubTab || 'kategori',
+  );
   const [lockStatus, setLockStatus] = useState<SettingsLockStatus | null>(null);
   const [isCheckingLock, setIsCheckingLock] = useState(true);
 
@@ -222,8 +286,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isSubmittingUnlock, setIsSubmittingUnlock] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
 
-  // Category search
+  // Category & AI rule search/management
   const [categorySearch, setCategorySearch] = useState('');
+  const [aiRuleSearch, setAiRuleSearch] = useState('');
+  const [togglingAiRuleKey, setTogglingAiRuleKey] = useState<string | null>(
+    null,
+  );
+  const [deleteAiRuleTarget, setDeleteAiRuleTarget] =
+    useState<AiInputRule | null>(null);
+  const [confirmResetAiRules, setConfirmResetAiRules] = useState(false);
+  const [isProcessingAiRuleModal, setIsProcessingAiRuleModal] = useState(false);
+  const [aiRuleFeedback, setAiRuleFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // AI Appearance Assistant chat states
   const [aiChatMessages, setAiChatMessages] = useState<
@@ -318,6 +394,164 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
 
+  // Per-device identity & multi-device notification settings
+  const [deviceIdLabel] = useState<string>(() => getOrCreateDeviceId());
+  const [deviceNameInput, setDeviceNameInput] = useState<string>(() =>
+    getSavedCustomDeviceName(),
+  );
+  const [localMultiNotif, setLocalMultiNotif] = useState<boolean>(
+    () => multiNotifEnabled ?? isMultiDeviceNotifEnabled(),
+  );
+  const [localBrowserNotif, setLocalBrowserNotif] = useState<boolean>(
+    () => browserNotifEnabled ?? isBrowserNotifEnabled(),
+  );
+  const [deviceFeedback, setDeviceFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // AI provider (Gemini & Groq) ON/OFF toggles
+  const [aiProviderSettings, setAiProviderSettings] =
+    useState<AiProviderSettings | null>(null);
+  const [isLoadingAiSettings, setIsLoadingAiSettings] = useState(false);
+  const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
+  const [aiProviderFeedback, setAiProviderFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Telegram Bot notification ON/OFF toggle
+  const [notificationSettings, setNotificationSettings] =
+    useState<NotificationSettings | null>(null);
+  const [isLoadingNotifSettings, setIsLoadingNotifSettings] = useState(false);
+  const [isSavingNotifSettings, setIsSavingNotifSettings] = useState(false);
+  const [tgNotifFeedback, setTgNotifFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Gemini & Groq API Key inputs
+  const [geminiKeyInput, setGeminiKeyInput] = useState('');
+  const [showGeminiKeyInput, setShowGeminiKeyInput] = useState(false);
+  const [groqKeyInput, setGroqKeyInput] = useState('');
+  const [showGroqKeyInput, setShowGroqKeyInput] = useState(false);
+  const [isSavingAiKey, setIsSavingAiKey] = useState<'gemini' | 'groq' | null>(
+    null,
+  );
+  const [aiKeyFeedback, setAiKeyFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Telegram Bot Token & Allowed Chat ID settings
+  const [telegramSettings, setTelegramSettings] =
+    useState<TelegramSettings | null>(null);
+  const [isLoadingTelegramSettings, setIsLoadingTelegramSettings] =
+    useState(false);
+  const [telegramTokenInput, setTelegramTokenInput] = useState('');
+  const [showTelegramTokenInput, setShowTelegramTokenInput] = useState(false);
+  const [telegramChatIdsInput, setTelegramChatIdsInput] = useState('');
+  const [isSavingTelegram, setIsSavingTelegram] = useState<
+    'token' | 'chatIds' | null
+  >(null);
+  const [telegramFeedback, setTelegramFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (requestedSubTab) {
+      setActiveTab(requestedSubTab);
+      onRequestedSubTabHandled?.();
+    }
+  }, [requestedSubTab, onRequestedSubTabHandled]);
+
+  useEffect(() => {
+    if (typeof multiNotifEnabled === 'boolean') {
+      setLocalMultiNotif(multiNotifEnabled);
+    }
+  }, [multiNotifEnabled]);
+
+  useEffect(() => {
+    if (typeof browserNotifEnabled === 'boolean') {
+      setLocalBrowserNotif(browserNotifEnabled);
+    }
+  }, [browserNotifEnabled]);
+
+  const emitDevicePrefs = useCallback(
+    (nextMulti: boolean, nextBrowser: boolean) => {
+      onDevicePrefsChanged?.({
+        deviceLabel: getDeviceDisplayLabel(),
+        multiNotifEnabled: nextMulti,
+        browserNotifEnabled: nextBrowser,
+      });
+    },
+    [onDevicePrefsChanged],
+  );
+
+  const handleSaveDeviceName = (e: React.FormEvent) => {
+    e.preventDefault();
+    const saved = saveCustomDeviceName(deviceNameInput);
+    setDeviceNameInput(saved);
+    emitDevicePrefs(localMultiNotif, localBrowserNotif);
+    setDeviceFeedback({
+      tone: 'success',
+      text: saved
+        ? `Nama perangkat disimpan sebagai "${saved}".`
+        : `Nama kustom dihapus. Perangkat memakai ID bawaan (${deviceIdLabel}).`,
+    });
+  };
+
+  const handleToggleMultiNotif = (next: boolean) => {
+    setMultiDeviceNotifEnabled(next);
+    setLocalMultiNotif(next);
+    emitDevicePrefs(next, localBrowserNotif);
+  };
+
+  const handleToggleBrowserNotif = async (next: boolean) => {
+    setDeviceFeedback(null);
+    if (!next) {
+      setBrowserNotifEnabled(false);
+      setLocalBrowserNotif(false);
+      emitDevicePrefs(localMultiNotif, false);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') {
+      setBrowserNotifEnabled(false);
+      setLocalBrowserNotif(false);
+      setDeviceFeedback({
+        tone: 'error',
+        text: 'Browser ini belum mendukung notifikasi sistem. Jika memakai iPhone, pasang dulu ke Layar Utama (PWA).',
+      });
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = 'denied';
+      }
+    }
+    if (perm !== 'granted') {
+      setBrowserNotifEnabled(false);
+      setLocalBrowserNotif(false);
+      emitDevicePrefs(localMultiNotif, false);
+      setDeviceFeedback({
+        tone: 'error',
+        text: 'Izin notifikasi ditolak di browser. Aktifkan izin notifikasi di pengaturan situs browser Anda.',
+      });
+      return;
+    }
+    setBrowserNotifEnabled(true);
+    setLocalBrowserNotif(true);
+    emitDevicePrefs(localMultiNotif, true);
+    setDeviceFeedback({
+      tone: 'success',
+      text: 'Notifikasi sistem browser aktif untuk perubahan dari HP lain & Bot Telegram.',
+    });
+  };
+
   const refreshLockStatus = useCallback(async () => {
     setIsCheckingLock(true);
     try {
@@ -347,6 +581,402 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setShowUnlockPassword(false);
     }
   }, [isUnlocked]);
+
+  const loadAiProviderSettings = useCallback(async () => {
+    if (!appsScriptUrl.trim()) return;
+    setIsLoadingAiSettings(true);
+    try {
+      const cfg = await fetchAiProviderSettings(appsScriptUrl);
+      setAiProviderSettings(cfg);
+    } catch (err: unknown) {
+      setAiProviderFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat status mesin AI dari Apps Script.',
+      });
+    } finally {
+      setIsLoadingAiSettings(false);
+    }
+  }, [appsScriptUrl]);
+
+  useEffect(() => {
+    if (isUnlocked && activeTab === 'mesin_ai' && appsScriptUrl.trim()) {
+      void loadAiProviderSettings();
+    }
+  }, [isUnlocked, activeTab, appsScriptUrl, loadAiProviderSettings]);
+
+  const loadNotificationSettings = useCallback(async () => {
+    if (!appsScriptUrl.trim()) return;
+    setIsLoadingNotifSettings(true);
+    try {
+      const cfg = await fetchNotificationSettings(appsScriptUrl);
+      setNotificationSettings(cfg);
+    } catch (err: unknown) {
+      setTgNotifFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat status notifikasi Telegram dari Apps Script.',
+      });
+    } finally {
+      setIsLoadingNotifSettings(false);
+    }
+  }, [appsScriptUrl]);
+
+  useEffect(() => {
+    if (isUnlocked && activeTab === 'notifikasi' && appsScriptUrl.trim()) {
+      void loadNotificationSettings();
+    }
+  }, [isUnlocked, activeTab, appsScriptUrl, loadNotificationSettings]);
+
+  const handleToggleTelegramNotif = async (nextEnabled: boolean) => {
+    if (!appsScriptUrl.trim() || isSavingNotifSettings) return;
+    setTgNotifFeedback(null);
+    setIsSavingNotifSettings(true);
+    try {
+      const updated = await updateNotificationSettings(
+        { telegramWebNotifEnabled: nextEnabled },
+        appsScriptUrl,
+      );
+      setNotificationSettings(updated);
+      setTgNotifFeedback({
+        tone: updated.telegramWebNotifEnabled ? 'success' : 'warning',
+        text: updated.telegramWebNotifEnabled
+          ? 'Notifikasi ke Bot Telegram saat Web App mengubah data diaktifkan.'
+          : 'Notifikasi ke Bot Telegram saat Web App mengubah data dinonaktifkan.',
+      });
+    } catch (err: unknown) {
+      setTgNotifFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pengaturan notifikasi Telegram.',
+      });
+    } finally {
+      setIsSavingNotifSettings(false);
+    }
+  };
+
+  const loadTelegramSettings = useCallback(async () => {
+    if (!appsScriptUrl.trim()) return;
+    setIsLoadingTelegramSettings(true);
+    try {
+      const cfg = await fetchTelegramSettings(appsScriptUrl);
+      setTelegramSettings(cfg);
+      if (cfg.supported) {
+        setTelegramChatIdsInput(cfg.telegramAllowedChatIds || '');
+      }
+    } catch (err: unknown) {
+      setTelegramFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat pengaturan Bot Telegram dari Apps Script.',
+      });
+    } finally {
+      setIsLoadingTelegramSettings(false);
+    }
+  }, [appsScriptUrl]);
+
+  useEffect(() => {
+    if (isUnlocked && activeTab === 'telegram' && appsScriptUrl.trim()) {
+      void loadTelegramSettings();
+    }
+  }, [isUnlocked, activeTab, appsScriptUrl, loadTelegramSettings]);
+
+  const handleSaveGeminiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appsScriptUrl.trim() || isSavingAiKey) return;
+    const trimmed = geminiKeyInput.trim();
+    if (trimmed.length < 10) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text: 'Masukkan GEMINI_API_KEY yang valid (minimal 10 karakter).',
+      });
+      return;
+    }
+    setAiKeyFeedback(null);
+    setIsSavingAiKey('gemini');
+    try {
+      const updated = await updateAiApiKeys(
+        { geminiApiKey: trimmed },
+        appsScriptUrl,
+      );
+      setAiProviderSettings(updated);
+      setGeminiKeyInput('');
+      setShowGeminiKeyInput(false);
+      setAiKeyFeedback({
+        tone: 'success',
+        text: `GEMINI_API_KEY berhasil disimpan (${updated.geminiKeyHint || 'terpasang'}). Langsung aktif di Web App & Bot Telegram.`,
+      });
+    } catch (err: unknown) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan GEMINI_API_KEY.',
+      });
+    } finally {
+      setIsSavingAiKey(null);
+    }
+  };
+
+  const handleClearGeminiKey = async () => {
+    if (!appsScriptUrl.trim() || isSavingAiKey) return;
+    setAiKeyFeedback(null);
+    setIsSavingAiKey('gemini');
+    try {
+      const updated = await updateAiApiKeys(
+        { clearGeminiKey: true },
+        appsScriptUrl,
+      );
+      setAiProviderSettings(updated);
+      setGeminiKeyInput('');
+      setAiKeyFeedback({
+        tone: 'warning',
+        text: 'GEMINI_API_KEY telah dihapus dari Script Properties.',
+      });
+    } catch (err: unknown) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error ? err.message : 'Gagal menghapus GEMINI_API_KEY.',
+      });
+    } finally {
+      setIsSavingAiKey(null);
+    }
+  };
+
+  const handleSaveGroqKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appsScriptUrl.trim() || isSavingAiKey) return;
+    const trimmed = groqKeyInput.trim();
+    if (trimmed.length < 10) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text: 'Masukkan GROQ_API_KEY yang valid (minimal 10 karakter).',
+      });
+      return;
+    }
+    setAiKeyFeedback(null);
+    setIsSavingAiKey('groq');
+    try {
+      const updated = await updateAiApiKeys(
+        { groqApiKey: trimmed },
+        appsScriptUrl,
+      );
+      setAiProviderSettings(updated);
+      setGroqKeyInput('');
+      setShowGroqKeyInput(false);
+      setAiKeyFeedback({
+        tone: 'success',
+        text: `GROQ_API_KEY berhasil disimpan (${updated.groqKeyCount} key terpasang). Langsung aktif di Web App & Bot Telegram.`,
+      });
+    } catch (err: unknown) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error ? err.message : 'Gagal menyimpan GROQ_API_KEY.',
+      });
+    } finally {
+      setIsSavingAiKey(null);
+    }
+  };
+
+  const handleClearGroqKey = async () => {
+    if (!appsScriptUrl.trim() || isSavingAiKey) return;
+    setAiKeyFeedback(null);
+    setIsSavingAiKey('groq');
+    try {
+      const updated = await updateAiApiKeys(
+        { clearGroqKey: true },
+        appsScriptUrl,
+      );
+      setAiProviderSettings(updated);
+      setGroqKeyInput('');
+      setAiKeyFeedback({
+        tone: 'warning',
+        text: 'GROQ_API_KEY telah dihapus dari Script Properties.',
+      });
+    } catch (err: unknown) {
+      setAiKeyFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error ? err.message : 'Gagal menghapus GROQ_API_KEY.',
+      });
+    } finally {
+      setIsSavingAiKey(null);
+    }
+  };
+
+  const handleSaveTelegramToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appsScriptUrl.trim() || isSavingTelegram) return;
+    const trimmed = telegramTokenInput.trim();
+    if (!trimmed) {
+      setTelegramFeedback({
+        tone: 'error',
+        text: 'Masukkan Token Bot Telegram dari @BotFather terlebih dahulu.',
+      });
+      return;
+    }
+    setTelegramFeedback(null);
+    setIsSavingTelegram('token');
+    try {
+      const updated = await updateTelegramSettings(
+        { telegramBotToken: trimmed },
+        appsScriptUrl,
+      );
+      setTelegramSettings(updated);
+      setTelegramTokenInput('');
+      setShowTelegramTokenInput(false);
+      setTelegramFeedback({
+        tone: 'success',
+        text: updated.botUsername
+          ? `Token Bot Telegram terverifikasi & disimpan (${updated.botUsername}).`
+          : 'Token Bot Telegram berhasil diverifikasi & disimpan.',
+      });
+    } catch (err: unknown) {
+      setTelegramFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan Token Bot Telegram.',
+      });
+    } finally {
+      setIsSavingTelegram(null);
+    }
+  };
+
+  const handleClearTelegramToken = async () => {
+    if (!appsScriptUrl.trim() || isSavingTelegram) return;
+    setTelegramFeedback(null);
+    setIsSavingTelegram('token');
+    try {
+      const updated = await updateTelegramSettings(
+        { clearTelegramBotToken: true },
+        appsScriptUrl,
+      );
+      setTelegramSettings(updated);
+      setTelegramTokenInput('');
+      setTelegramFeedback({
+        tone: 'warning',
+        text: 'Token Bot Telegram telah dihapus dari Script Properties.',
+      });
+    } catch (err: unknown) {
+      setTelegramFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghapus Token Bot Telegram.',
+      });
+    } finally {
+      setIsSavingTelegram(null);
+    }
+  };
+
+  const handleSaveTelegramChatIds = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appsScriptUrl.trim() || isSavingTelegram) return;
+    setTelegramFeedback(null);
+    setIsSavingTelegram('chatIds');
+    try {
+      const updated = await updateTelegramSettings(
+        { telegramAllowedChatIds: telegramChatIdsInput },
+        appsScriptUrl,
+      );
+      setTelegramSettings(updated);
+      setTelegramChatIdsInput(updated.telegramAllowedChatIds);
+      setTelegramFeedback({
+        tone: updated.telegramChatCount > 0 ? 'success' : 'warning',
+        text:
+          updated.telegramChatCount > 0
+            ? `Chat ID Telegram berhasil disimpan (${updated.telegramChatCount} chat diizinkan).`
+            : 'Daftar Chat ID Telegram dikosongkan.',
+      });
+    } catch (err: unknown) {
+      setTelegramFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan Chat ID Telegram.',
+      });
+    } finally {
+      setIsSavingTelegram(null);
+    }
+  };
+
+  const handleToggleAiProvider = async (
+    provider: 'gemini' | 'groq',
+    nextEnabled: boolean,
+  ) => {
+    if (!appsScriptUrl.trim() || isSavingAiSettings) return;
+    const current = aiProviderSettings || {
+      supported: true,
+      geminiEnabled: true,
+      groqEnabled: true,
+      geminiConfigured: false,
+      groqConfigured: false,
+      geminiKeyCount: 0,
+      groqKeyCount: 0,
+    };
+
+    const nextGemini =
+      provider === 'gemini' ? nextEnabled : current.geminiEnabled;
+    const nextGroq = provider === 'groq' ? nextEnabled : current.groqEnabled;
+
+    setAiProviderFeedback(null);
+    setIsSavingAiSettings(true);
+    try {
+      const updated = await updateAiProviderSettings(
+        { geminiEnabled: nextGemini, groqEnabled: nextGroq },
+        appsScriptUrl,
+      );
+      setAiProviderSettings(updated);
+
+      if (!updated.geminiEnabled && !updated.groqEnabled) {
+        setAiProviderFeedback({
+          tone: 'warning',
+          text: 'Gemini AI dan Groq AI keduanya OFF. Aktifkan minimal salah satu agar parsing teks otomatis tetap berjalan.',
+        });
+      } else if (!updated.geminiEnabled && updated.groqEnabled) {
+        setAiProviderFeedback({
+          tone: 'success',
+          text: 'Mode khusus Groq AI aktif (Gemini OFF). Berlaku di Web App maupun Bot Telegram.',
+        });
+      } else if (updated.geminiEnabled && !updated.groqEnabled) {
+        setAiProviderFeedback({
+          tone: 'success',
+          text: 'Mode khusus Gemini AI aktif (Groq OFF). Berlaku di Web App maupun Bot Telegram.',
+        });
+      } else {
+        setAiProviderFeedback({
+          tone: 'success',
+          text: 'Gemini AI dan Groq AI keduanya aktif (Gemini utama, Groq cadangan otomatis).',
+        });
+      }
+      await onSpreadsheetReconfigured?.();
+    } catch (err: unknown) {
+      setAiProviderFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pengaturan mesin AI.',
+      });
+    } finally {
+      setIsSavingAiSettings(false);
+    }
+  };
 
   const updateAppearanceField = <K extends keyof AppearanceSettings>(
     key: K,
@@ -464,7 +1094,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await refreshLockStatus();
       const msg = res.syncedToServer
         ? 'Sandi khusus pengaturan berhasil disimpan ke Apps Script.'
-        : 'Sandi khusus pengaturan disimpan di perangkat ini. Perbarui kode Apps Script di tab Sheet & Log agar ikut tersinkron lintas perangkat.';
+        : 'Sandi khusus pengaturan disimpan di perangkat ini. Perbarui kode Apps Script di tab Sheet agar ikut tersinkron lintas perangkat.';
       setSettingsPassFeedback({ tone: 'success', text: msg });
       onSettingsPasswordSaved('Sandi masuk Pengaturan berhasil diperbarui.');
     } catch (err: unknown) {
@@ -946,6 +1576,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }, [categoriesRules, categorySearch]);
 
+  const aiInputRules = bootstrap?.aiRules?.rules || [];
+  const filteredAiInputRules = useMemo(() => {
+    const q = aiRuleSearch.trim().toLowerCase();
+    if (!q) return aiInputRules;
+    return aiInputRules.filter(
+      (rule) =>
+        rule.title.toLowerCase().includes(q) ||
+        rule.instruction.toLowerCase().includes(q),
+    );
+  }, [aiInputRules, aiRuleSearch]);
+
+  const handleToggleRuleItem = async (rule: AiInputRule, next: boolean) => {
+    const key = `${rule.rowIndex ?? 'x'}-${rule.title}`;
+    if (togglingAiRuleKey) return;
+    setTogglingAiRuleKey(key);
+    setAiRuleFeedback(null);
+    try {
+      await onToggleAiRule(rule, next);
+    } catch (err: unknown) {
+      setAiRuleFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengubah status aturan AI.',
+      });
+    } finally {
+      setTogglingAiRuleKey(null);
+    }
+  };
+
+  const handleConfirmDeleteAiRule = async () => {
+    if (!deleteAiRuleTarget || isProcessingAiRuleModal) return;
+    setIsProcessingAiRuleModal(true);
+    setAiRuleFeedback(null);
+    try {
+      await onDeleteAiRule(deleteAiRuleTarget);
+      setDeleteAiRuleTarget(null);
+    } catch (err: unknown) {
+      setAiRuleFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menghapus aturan AI.',
+      });
+      setDeleteAiRuleTarget(null);
+    } finally {
+      setIsProcessingAiRuleModal(false);
+    }
+  };
+
+  const handleConfirmResetAiRules = async () => {
+    if (!confirmResetAiRules || isProcessingAiRuleModal) return;
+    setIsProcessingAiRuleModal(true);
+    setAiRuleFeedback(null);
+    try {
+      await onResetAiRules();
+      setConfirmResetAiRules(false);
+    } catch (err: unknown) {
+      setAiRuleFeedback({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengembalikan aturan AI bawaan.',
+      });
+      setConfirmResetAiRules(false);
+    } finally {
+      setIsProcessingAiRuleModal(false);
+    }
+  };
+
   const logEntries = bootstrap?.logEntries || [];
   const filteredLogs = useMemo(() => {
     if (logFilter === 'all') return logEntries;
@@ -1208,9 +1911,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       icon: <Tag className="w-3.5 h-3.5 shrink-0" />,
     },
     {
+      id: 'aturan_ai',
+      label: 'Aturan AI',
+      icon: <Bot className="w-3.5 h-3.5 shrink-0" />,
+    },
+    {
+      id: 'mesin_ai',
+      label: 'Mesin AI',
+      icon: <Cpu className="w-3.5 h-3.5 shrink-0" />,
+    },
+    {
+      id: 'telegram',
+      label: 'Telegram',
+      icon: <Send className="w-3.5 h-3.5 shrink-0" />,
+    },
+    {
       id: 'tampilan',
       label: 'Tampilan',
       icon: <Palette className="w-3.5 h-3.5 shrink-0" />,
+    },
+    {
+      id: 'notifikasi',
+      label: 'Notifikasi',
+      icon: <Bell className="w-3.5 h-3.5 shrink-0" />,
     },
     {
       id: 'keamanan',
@@ -1219,8 +1942,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'sheet',
-      label: 'Sheet & Log',
+      label: 'Sheet',
       icon: <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />,
+    },
+    {
+      id: 'log',
+      label: 'Log',
+      icon: <History className="w-3.5 h-3.5 shrink-0" />,
     },
   ];
 
@@ -1326,6 +2054,214 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
               ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ==================== TAB 1B: ATURAN INPUT AI ==================== */}
+      {activeTab === 'aturan_ai' && (
+        <section className={`border rounded-2xl p-4 sm:p-6 space-y-4 ${cardClass}`}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-base font-semibold text-slate-900">
+                Daftar Aturan Input AI ({aiInputRules.length})
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                Atur cara AI memecah transaksi, menghitung perkalian, atau
+                memilih kategori. Tersimpan di sheet{' '}
+                <span className="font-mono font-medium text-slate-700">
+                  {bootstrap?.aiRuleTabTitle || 'ATURAN_AI'}
+                </span>{' '}
+                dan otomatis berlaku di semua HP serta Bot Telegram.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setConfirmResetAiRules(true)}
+                disabled={!bootstrap || bootstrap.aiRulesSupported === false}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Reset Bawaan</span>
+              </button>
+              <button
+                type="button"
+                onClick={onAddAiRule}
+                disabled={!bootstrap || bootstrap.aiRulesSupported === false}
+                className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-50 ${accent.primaryBtnClass}`}
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Tambah Aturan</span>
+              </button>
+            </div>
+          </div>
+
+          {bootstrap && bootstrap.aiRulesSupported === false && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 space-y-2">
+              <p className="leading-relaxed">
+                Apps Script yang terpasang belum mendukung penyimpanan sheet{' '}
+                <span className="font-mono font-semibold">ATURAN_AI</span>.
+                Salin kode terbaru lalu klik{' '}
+                <strong>Deploy New Version</strong> agar aturan AI bisa
+                diedit dan tersinkron ke semua HP serta Bot Telegram.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenWriteSetup}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-800 transition-colors"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Buka Setup Apps Script</span>
+              </button>
+            </div>
+          )}
+
+          {aiRuleFeedback && (
+            <div
+              role="alert"
+              className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+            >
+              {aiRuleFeedback.text}
+            </div>
+          )}
+
+          {aiInputRules.length > 6 && (
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={aiRuleSearch}
+                onChange={(e) => setAiRuleSearch(e.target.value)}
+                placeholder="Cari judul atau isi aturan AI..."
+                className={`w-full rounded-xl border border-slate-300 bg-white pl-10 pr-3.5 py-2.5 min-h-[42px] text-base sm:text-sm text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+              />
+            </div>
+          )}
+
+          {!bootstrap ? (
+            <div className="py-10 text-center text-sm text-slate-500">
+              Memuat daftar aturan AI dari Google Sheets...
+            </div>
+          ) : aiInputRules.length === 0 ? (
+            <div className="border border-dashed border-slate-200 rounded-xl px-4 py-8 text-center space-y-3">
+              <p className="text-sm text-slate-500">
+                Belum ada aturan AI kustom yang tersimpan.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={onAddAiRule}
+                  disabled={bootstrap.aiRulesSupported === false}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-[#1E3A8A] bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>Tambah Aturan Baru</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResetAiRules(true)}
+                  disabled={bootstrap.aiRulesSupported === false}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-slate-100 border border-slate-200 hover:bg-slate-200 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Muat Aturan Bawaan</span>
+                </button>
+              </div>
+            </div>
+          ) : filteredAiInputRules.length === 0 ? (
+            <div className="py-8 text-center text-sm text-slate-500">
+              Tidak ada aturan yang cocok dengan "{aiRuleSearch}".
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {filteredAiInputRules.map((rule, idx) => {
+                const ruleKey = `${rule.rowIndex ?? idx}-${rule.title}`;
+                const isToggling = togglingAiRuleKey === ruleKey;
+                return (
+                  <div
+                    key={ruleKey}
+                    className="py-3.5 space-y-2.5 sm:grid sm:grid-cols-12 sm:items-center sm:gap-4 sm:space-y-0"
+                  >
+                    <div className="sm:col-span-4 space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-xs text-slate-400 shrink-0 tabular-nums">
+                          {String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span
+                          className={`text-sm font-semibold break-words ${
+                            rule.enabled ? 'text-slate-900' : 'text-slate-400'
+                          }`}
+                        >
+                          {rule.title}
+                        </span>
+                      </div>
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                          rule.enabled
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {rule.enabled ? 'Aktif' : 'Nonaktif'}
+                      </span>
+                    </div>
+
+                    <div
+                      className={`sm:col-span-5 text-xs sm:text-sm leading-relaxed break-words ${
+                        rule.enabled ? 'text-slate-600' : 'text-slate-400'
+                      }`}
+                    >
+                      {rule.instruction || 'Belum ada isi instruksi.'}
+                    </div>
+
+                    <div className="sm:col-span-3 flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={rule.enabled}
+                        aria-label={`${rule.enabled ? 'Nonaktifkan' : 'Aktifkan'} aturan ${rule.title}`}
+                        disabled={isToggling || bootstrap.aiRulesSupported === false}
+                        onClick={() =>
+                          void handleToggleRuleItem(rule, !rule.enabled)
+                        }
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:opacity-50 ${
+                          rule.enabled ? 'bg-emerald-600' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                            rule.enabled ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onEditAiRule(rule)}
+                        disabled={bootstrap.aiRulesSupported === false}
+                        aria-label={`Edit aturan ${rule.title}`}
+                        className="inline-flex items-center justify-center gap-1 px-2.5 py-2 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 hover:bg-blue-50 hover:text-[#1E3A8A] hover:border-blue-200 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+                      >
+                        <Pencil className="w-3.5 h-3.5 shrink-0" />
+                        <span>Edit</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setDeleteAiRuleTarget(rule)}
+                        disabled={bootstrap.aiRulesSupported === false}
+                        aria-label={`Hapus aturan ${rule.title}`}
+                        title={`Hapus aturan ${rule.title}`}
+                        className="min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50 border border-slate-200 rounded-xl transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -1837,6 +2773,315 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </section>
+      )}
+
+      {/* ==================== TAB 2B: NOTIFIKASI ON / OFF ==================== */}
+      {activeTab === 'notifikasi' && (
+        <div className="space-y-4 sm:space-y-5">
+          {/* Sakelar ON / OFF Notifikasi */}
+          <section className={`border rounded-2xl p-4 sm:p-6 space-y-4 ${cardClass}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-slate-600 shrink-0" />
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Pengaturan Notifikasi (ON / OFF)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Aktifkan atau nonaktifkan notifikasi perubahan data di perangkat
+                  ini maupun pengiriman notifikasi ke Bot Telegram.
+                </p>
+              </div>
+              {appsScriptUrl.trim() && (
+                <button
+                  type="button"
+                  onClick={() => void loadNotificationSettings()}
+                  disabled={isLoadingNotifSettings || isSavingNotifSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors self-start sm:self-center shrink-0 disabled:opacity-50"
+                >
+                  {isLoadingNotifSettings ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Muat Ulang</span>
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-3 pt-1">
+              {/* 1. Notifikasi Multi-Perangkat di Aplikasi Web */}
+              <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-900">
+                      Notifikasi Perubahan Antar-HP (Aplikasi Web)
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                        localMultiNotif
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {localMultiNotif ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Menampilkan banner pop-up dan lencana angka pada ikon lonceng
+                    saat HP lain atau Bot Telegram menambah, mengedit, atau
+                    menghapus data. (Berlaku khusus di perangkat ini)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={localMultiNotif}
+                  aria-label="Aktifkan atau nonaktifkan notifikasi perubahan antar-HP"
+                  onClick={() => {
+                    const next = !localMultiNotif;
+                    handleToggleMultiNotif(next);
+                    setDeviceFeedback({
+                      tone: 'success',
+                      text: next
+                        ? 'Notifikasi perubahan antar-HP di perangkat ini diaktifkan.'
+                        : 'Notifikasi perubahan antar-HP di perangkat ini dinonaktifkan.',
+                    });
+                  }}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none ${
+                    localMultiNotif ? 'bg-emerald-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                      localMultiNotif ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 2. Notifikasi Sistem Browser / Layar */}
+              <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-900">
+                      Notifikasi Sistem Browser / Layar
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                        localBrowserNotif
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {localBrowserNotif ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Memicu notifikasi sistem HP/browser saat pembaruan masuk
+                    sementara tab aplikasi sedang tidak aktif atau diminimize.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={localBrowserNotif}
+                  aria-label="Aktifkan atau nonaktifkan notifikasi sistem browser"
+                  onClick={() => void handleToggleBrowserNotif(!localBrowserNotif)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none ${
+                    localBrowserNotif ? 'bg-emerald-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                      localBrowserNotif ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 3. Notifikasi ke Bot Telegram saat Web App mengubah data */}
+              <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-semibold text-slate-900">
+                      Notifikasi ke Bot Telegram (Dari Web App)
+                    </span>
+                    <span
+                      className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                        (notificationSettings?.telegramWebNotifEnabled ?? true)
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {(notificationSettings?.telegramWebNotifEnabled ?? true)
+                        ? 'ON'
+                        : 'OFF'}
+                    </span>
+                    {notificationSettings?.supported && (
+                      <span
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                          notificationSettings.telegramConfigured
+                            ? 'bg-sky-100 text-sky-800'
+                            : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {notificationSettings.telegramConfigured
+                          ? `Bot terhubung (${notificationSettings.telegramChatCount} chat)`
+                          : 'Bot belum dipasang'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    Mengirim ringkasan ke Bot Telegram secara otomatis setiap kali
+                    ada input, edit, atau hapus dari aplikasi web. (Tersinkron
+                    untuk semua HP)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={
+                    notificationSettings?.telegramWebNotifEnabled ?? true
+                  }
+                  aria-label="Aktifkan atau nonaktifkan notifikasi ke Bot Telegram"
+                  disabled={
+                    !appsScriptUrl.trim() ||
+                    isLoadingNotifSettings ||
+                    isSavingNotifSettings ||
+                    notificationSettings?.supported === false
+                  }
+                  onClick={() =>
+                    void handleToggleTelegramNotif(
+                      !(notificationSettings?.telegramWebNotifEnabled ?? true),
+                    )
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:opacity-50 ${
+                    (notificationSettings?.telegramWebNotifEnabled ?? true)
+                      ? 'bg-emerald-600'
+                      : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                      (notificationSettings?.telegramWebNotifEnabled ?? true)
+                        ? 'translate-x-5'
+                        : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {notificationSettings && !notificationSettings.supported && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 space-y-2">
+                <p className="leading-relaxed">
+                  Sakelar ON/OFF notifikasi ke Bot Telegram memerlukan kode Apps
+                  Script terbaru. Salin kode terbaru lalu klik{' '}
+                  <strong>Deploy New Version</strong>.
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenWriteSetup}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-800 transition-colors"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Buka Setup Apps Script</span>
+                </button>
+              </div>
+            )}
+
+            {tgNotifFeedback && (
+              <div
+                role={tgNotifFeedback.tone === 'error' ? 'alert' : 'status'}
+                className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed flex items-center gap-2 ${
+                  tgNotifFeedback.tone === 'error'
+                    ? 'border-red-200 bg-red-50 text-red-800'
+                    : tgNotifFeedback.tone === 'warning'
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                }`}
+              >
+                {tgNotifFeedback.tone === 'success' && (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                )}
+                <span>{tgNotifFeedback.text}</span>
+              </div>
+            )}
+          </section>
+
+          {/* Identitas Perangkat Ini */}
+          <section className={`border rounded-2xl p-4 sm:p-6 space-y-4 ${cardClass}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Smartphone className="w-4 h-4 text-slate-600 shrink-0" />
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Identitas Perangkat Ini
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Jika aplikasi dipakai di beberapa HP dengan Sheet yang sama,
+                  nama ini menandai siapa yang mengubah data dan mencegah HP
+                  Anda menerima notifikasi untuk input Anda sendiri.
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] font-mono font-semibold text-slate-700 shrink-0 self-start sm:self-center">
+                ID: {deviceIdLabel}
+              </span>
+            </div>
+
+            <form
+              onSubmit={handleSaveDeviceName}
+              className="pt-3 border-t border-slate-100 space-y-2.5"
+            >
+              <label
+                htmlFor="device-custom-name"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Nama Perangkat Ini (Opsional)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="device-custom-name"
+                  type="text"
+                  maxLength={32}
+                  value={deviceNameInput}
+                  onChange={(e) => {
+                    setDeviceNameInput(e.target.value);
+                    if (deviceFeedback) setDeviceFeedback(null);
+                  }}
+                  placeholder={`Contoh: HP Utama, HP Istri, HP Kasir (kosong = ${deviceIdLabel})`}
+                  className={`flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[42px] text-base sm:text-xs text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                />
+                <button
+                  type="submit"
+                  className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 ${accent.primaryBtnClass}`}
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Simpan Nama</span>
+                </button>
+              </div>
+            </form>
+
+            {deviceFeedback && (
+              <div
+                role={deviceFeedback.tone === 'error' ? 'alert' : 'status'}
+                className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed flex items-center gap-2 ${
+                  deviceFeedback.tone === 'error'
+                    ? 'border-red-200 bg-red-50 text-red-800'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                }`}
+              >
+                {deviceFeedback.tone === 'success' && (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                )}
+                <span>{deviceFeedback.text}</span>
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* ==================== TAB 3: KEAMANAN & SANDI ==================== */}
@@ -2649,7 +3894,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </section>
       )}
 
-      {/* ==================== TAB 4: SHEET, APPS SCRIPT & LOG ==================== */}
+      {/* ==================== TAB 4: KONEKSI & STRUKTUR SHEET ==================== */}
       {activeTab === 'sheet' && (
         <div className="space-y-4 sm:space-y-5">
           {/* Spreadsheet & Apps Script Connection (Privacy-Safe, No Raw ID Exposed) */}
@@ -2883,9 +4128,716 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </section>
             </div>
           )}
+        </div>
+      )}
 
-          {/* Audit Log Viewer */}
-          <section className={`border rounded-2xl p-4 sm:p-6 ${cardClass}`}>
+      {/* ==================== TAB 5: MESIN AI & API KEY (GEMINI & GROQ) ==================== */}
+      {activeTab === 'mesin_ai' && (
+        <div className="space-y-4 sm:space-y-5">
+          <section className={`border rounded-2xl p-4 sm:p-6 space-y-4 ${cardClass}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-slate-600 shrink-0" />
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Pengaturan Mesin AI (Gemini &amp; Groq)
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  Atur mesin AI mana yang aktif untuk membaca teks transaksi dan
+                  asisten (berlaku sekaligus untuk Web App dan Bot Telegram).
+                </p>
+              </div>
+              {isLoadingAiSettings ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 shrink-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Memuat...</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void loadAiProviderSettings()}
+                  disabled={!appsScriptUrl.trim() || isSavingAiSettings}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors self-start sm:self-center shrink-0 disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Muat Ulang</span>
+                </button>
+              )}
+            </div>
+
+            {!appsScriptUrl.trim() ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                Hubungkan URL Web App Apps Script terlebih dahulu untuk mengatur
+                status dan API Key Gemini AI maupun Groq AI.
+              </div>
+            ) : aiProviderSettings && !aiProviderSettings.supported ? (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 space-y-2">
+                <p className="leading-relaxed">
+                  Apps Script yang sedang terpasang belum mendukung pengaturan
+                  ON/OFF Gemini &amp; Groq dari menu Pengaturan. Salin kode terbaru
+                  lalu klik <strong>Deploy New Version</strong>.
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenWriteSetup}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-800 transition-colors"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Buka Setup Apps Script</span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Gemini AI Toggle Card */}
+                  <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Gemini AI
+                        </span>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                            aiProviderSettings?.geminiConfigured
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {aiProviderSettings?.geminiConfigured
+                            ? `Terpasang (${aiProviderSettings.geminiKeyHint || 'aktif'})`
+                            : 'Key belum ada'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        Prioritas utama jika aktif. Pakai GEMINI_API_KEY di
+                        Script Properties.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={aiProviderSettings?.geminiEnabled ?? true}
+                      aria-label="Aktifkan atau nonaktifkan Gemini AI"
+                      disabled={isSavingAiSettings || isLoadingAiSettings}
+                      onClick={() =>
+                        void handleToggleAiProvider(
+                          'gemini',
+                          !(aiProviderSettings?.geminiEnabled ?? true),
+                        )
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:opacity-50 ${
+                        (aiProviderSettings?.geminiEnabled ?? true)
+                          ? 'bg-emerald-600'
+                          : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          (aiProviderSettings?.geminiEnabled ?? true)
+                            ? 'translate-x-5'
+                            : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Groq AI Toggle Card */}
+                  <div className="flex items-start justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50/70">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Groq AI (Gratis)
+                        </span>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-semibold ${
+                            aiProviderSettings?.groqConfigured
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {aiProviderSettings?.groqConfigured
+                            ? `${aiProviderSettings.groqKeyCount} key (${aiProviderSettings.groqKeyHint || 'aktif'})`
+                            : 'Key belum ada'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 leading-relaxed">
+                        Cadangan otomatis jika Gemini bermasalah, atau jadi AI
+                        utama bila Gemini OFF.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={aiProviderSettings?.groqEnabled ?? true}
+                      aria-label="Aktifkan atau nonaktifkan Groq AI"
+                      disabled={isSavingAiSettings || isLoadingAiSettings}
+                      onClick={() =>
+                        void handleToggleAiProvider(
+                          'groq',
+                          !(aiProviderSettings?.groqEnabled ?? true),
+                        )
+                      }
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:opacity-50 ${
+                        (aiProviderSettings?.groqEnabled ?? true)
+                          ? 'bg-emerald-600'
+                          : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          (aiProviderSettings?.groqEnabled ?? true)
+                            ? 'translate-x-5'
+                            : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live active mode summary */}
+                {aiProviderSettings && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
+                      !aiProviderSettings.geminiEnabled &&
+                      !aiProviderSettings.groqEnabled
+                        ? 'border-red-200 bg-red-50 text-red-800'
+                        : 'border-slate-200 bg-slate-50 text-slate-700'
+                    }`}
+                  >
+                    {aiProviderSettings.geminiEnabled &&
+                      aiProviderSettings.groqEnabled && (
+                        <span>
+                          <strong>Mode Aktif:</strong> Gemini AI + Groq AI (Gemini
+                          diproses lebih dulu, otomatis pindah ke Groq jika kuota
+                          penuh/gagal).
+                        </span>
+                      )}
+                    {!aiProviderSettings.geminiEnabled &&
+                      aiProviderSettings.groqEnabled && (
+                        <span>
+                          <strong>Mode Aktif:</strong> Hanya Groq AI (Gemini
+                          dilewati langsung agar lebih cepat jika key Gemini sedang
+                          bermasalah).
+                        </span>
+                      )}
+                    {aiProviderSettings.geminiEnabled &&
+                      !aiProviderSettings.groqEnabled && (
+                        <span>
+                          <strong>Mode Aktif:</strong> Hanya Gemini AI (cadangan
+                          Groq dinonaktifkan).
+                        </span>
+                      )}
+                    {!aiProviderSettings.geminiEnabled &&
+                      !aiProviderSettings.groqEnabled && (
+                        <span>
+                          <strong>Peringatan:</strong> Kedua mesin AI sedang OFF.
+                          Input teks AI di Web App &amp; Bot Telegram tidak akan
+                          bisa memproses catatan sampai minimal salah satu
+                          diaktifkan.
+                        </span>
+                      )}
+                  </div>
+                )}
+
+                {aiProviderFeedback && (
+                  <div
+                    role={
+                      aiProviderFeedback.tone === 'error' ? 'alert' : 'status'
+                    }
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed flex items-center gap-2 ${
+                      aiProviderFeedback.tone === 'error'
+                        ? 'border-red-200 bg-red-50 text-red-800'
+                        : aiProviderFeedback.tone === 'warning'
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    }`}
+                  >
+                    {aiProviderFeedback.tone === 'success' && (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                    )}
+                    <span>{aiProviderFeedback.text}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Kelola & Ganti API Key Gemini & Groq */}
+          {appsScriptUrl.trim() && (
+            <section className={`border rounded-2xl p-4 sm:p-6 space-y-5 ${cardClass}`}>
+              <div>
+                <div className="flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-slate-600 shrink-0" />
+                  <h3 className="text-base font-semibold text-slate-900">
+                    Ganti API Key Gemini &amp; Groq
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  API Key disimpan aman di{' '}
+                  <span className="font-mono text-slate-700">
+                    Script Properties
+                  </span>{' '}
+                  Google Apps Script Anda (bukan di browser). Demi keamanan,
+                  key lama tidak ditampilkan utuh.
+                </p>
+              </div>
+
+              {/* Form Ganti Gemini API Key */}
+              <form
+                onSubmit={(e) => void handleSaveGeminiKey(e)}
+                className="pt-4 border-t border-slate-100 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="gemini-api-key-input"
+                    className="text-xs font-semibold text-slate-800"
+                  >
+                    Gemini API Key (<span className="font-mono">GEMINI_API_KEY</span>)
+                  </label>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                      aiProviderSettings?.geminiConfigured
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {aiProviderSettings?.geminiConfigured
+                      ? `Saat ini: ${aiProviderSettings.geminiKeyHint || 'Terpasang'}`
+                      : 'Belum diatur'}
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      id="gemini-api-key-input"
+                      type={showGeminiKeyInput ? 'text' : 'password'}
+                      value={geminiKeyInput}
+                      onChange={(e) => {
+                        setGeminiKeyInput(e.target.value);
+                        if (aiKeyFeedback) setAiKeyFeedback(null);
+                      }}
+                      autoComplete="off"
+                      placeholder="Tempel GEMINI_API_KEY baru (AIza... / AQ....)"
+                      className={`w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 py-2.5 min-h-[42px] text-base sm:text-xs font-mono text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowGeminiKeyInput((v) => !v)}
+                      aria-label={
+                        showGeminiKeyInput
+                          ? 'Sembunyikan Gemini API Key'
+                          : 'Tampilkan Gemini API Key'
+                      }
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
+                    >
+                      {showGeminiKeyInput ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={isSavingAiKey !== null || !geminiKeyInput.trim()}
+                      className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-50 ${accent.primaryBtnClass}`}
+                    >
+                      {isSavingAiKey === 'gemini' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      <span>Simpan Gemini</span>
+                    </button>
+                    {aiProviderSettings?.geminiConfigured && (
+                      <button
+                        type="button"
+                        disabled={isSavingAiKey !== null}
+                        onClick={() => void handleClearGeminiKey()}
+                        title="Hapus GEMINI_API_KEY"
+                        aria-label="Hapus GEMINI_API_KEY"
+                        className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-500 hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </form>
+
+              {/* Form Ganti Groq API Key */}
+              <form
+                onSubmit={(e) => void handleSaveGroqKey(e)}
+                className="pt-4 border-t border-slate-100 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label
+                    htmlFor="groq-api-key-input"
+                    className="text-xs font-semibold text-slate-800"
+                  >
+                    Groq API Key (<span className="font-mono">GROQ_API_KEY</span>)
+                  </label>
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                      aiProviderSettings?.groqConfigured
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {aiProviderSettings?.groqConfigured
+                      ? `Saat ini: ${aiProviderSettings.groqKeyCount} key (${aiProviderSettings.groqKeyHint || 'terpasang'})`
+                      : 'Belum diatur'}
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      id="groq-api-key-input"
+                      type={showGroqKeyInput ? 'text' : 'password'}
+                      value={groqKeyInput}
+                      onChange={(e) => {
+                        setGroqKeyInput(e.target.value);
+                        if (aiKeyFeedback) setAiKeyFeedback(null);
+                      }}
+                      autoComplete="off"
+                      placeholder="Tempel GROQ_API_KEY baru (gsk_..., pisah koma jika >1)"
+                      className={`w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 py-2.5 min-h-[42px] text-base sm:text-xs font-mono text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowGroqKeyInput((v) => !v)}
+                      aria-label={
+                        showGroqKeyInput
+                          ? 'Sembunyikan Groq API Key'
+                          : 'Tampilkan Groq API Key'
+                      }
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
+                    >
+                      {showGroqKeyInput ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={isSavingAiKey !== null || !groqKeyInput.trim()}
+                      className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-50 ${accent.primaryBtnClass}`}
+                    >
+                      {isSavingAiKey === 'groq' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      <span>Simpan Groq</span>
+                    </button>
+                    {aiProviderSettings?.groqConfigured && (
+                      <button
+                        type="button"
+                        disabled={isSavingAiKey !== null}
+                        onClick={() => void handleClearGroqKey()}
+                        title="Hapus GROQ_API_KEY"
+                        aria-label="Hapus GROQ_API_KEY"
+                        className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-500 hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Tips: Anda bisa mengisi 1 key atau beberapa key Groq sekaligus
+                  dipisahkan koma untuk cadangan kuota otomatis.
+                </p>
+              </form>
+
+              {aiKeyFeedback && (
+                <div
+                  role={aiKeyFeedback.tone === 'error' ? 'alert' : 'status'}
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed flex items-center gap-2 ${
+                    aiKeyFeedback.tone === 'error'
+                      ? 'border-red-200 bg-red-50 text-red-800'
+                      : aiKeyFeedback.tone === 'warning'
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  {aiKeyFeedback.tone === 'success' && (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  )}
+                  <span>{aiKeyFeedback.text}</span>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 5B: KONFIGURASI BOT TELEGRAM ==================== */}
+      {activeTab === 'telegram' && (
+        <section className={`border rounded-2xl p-4 sm:p-6 space-y-5 ${cardClass}`}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Send className="w-4 h-4 text-slate-600 shrink-0" />
+                <h3 className="text-base font-semibold text-slate-900">
+                  Konfigurasi Bot Telegram
+                </h3>
+              </div>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                Ganti Token Bot Telegram dan daftar Chat ID yang diizinkan
+                langsung dari sini tanpa perlu membuka Script Properties.
+              </p>
+            </div>
+            {appsScriptUrl.trim() && (
+              <button
+                type="button"
+                onClick={() => void loadTelegramSettings()}
+                disabled={isLoadingTelegramSettings || isSavingTelegram !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 transition-colors self-start sm:self-center shrink-0 disabled:opacity-50"
+              >
+                {isLoadingTelegramSettings ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
+                <span>Muat Ulang</span>
+              </button>
+            )}
+          </div>
+
+          {!appsScriptUrl.trim() ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+              Hubungkan URL Web App Apps Script terlebih dahulu untuk mengatur
+              Token &amp; Chat ID Bot Telegram.
+            </div>
+          ) : telegramSettings && !telegramSettings.supported ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 space-y-2">
+              <p className="leading-relaxed">
+                Apps Script yang sedang terpasang belum mendukung ganti Token
+                &amp; Chat ID Bot Telegram dari menu Pengaturan. Salin kode
+                terbaru lalu klik <strong>Deploy New Version</strong>.
+              </p>
+              <button
+                type="button"
+                onClick={onOpenWriteSetup}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white text-xs font-semibold hover:bg-amber-800 transition-colors"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>Buka Setup Apps Script</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Status badges */}
+              {telegramSettings && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span
+                    className={`inline-flex items-center px-2.5 py-1 rounded-lg font-semibold ${
+                      telegramSettings.telegramConfigured
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {telegramSettings.telegramConfigured
+                      ? `Token terpasang (${telegramSettings.telegramTokenHint})`
+                      : 'Token Bot belum diatur'}
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2.5 py-1 rounded-lg font-semibold ${
+                      telegramSettings.telegramChatCount > 0
+                        ? 'bg-sky-100 text-sky-800'
+                        : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {telegramSettings.telegramChatCount > 0
+                      ? `${telegramSettings.telegramChatCount} Chat ID diizinkan`
+                      : 'Chat ID belum diisi'}
+                  </span>
+                  <span
+                    className={`inline-flex items-center px-2.5 py-1 rounded-lg font-semibold ${
+                      telegramSettings.telegramPollingActive ||
+                      telegramSettings.telegramWebhookConfigured
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    }`}
+                  >
+                    {telegramSettings.telegramWebhookConfigured
+                      ? 'Mode: Webhook Aktif'
+                      : telegramSettings.telegramPollingActive
+                        ? 'Mode: Polling Aktif'
+                        : 'Trigger Polling belum aktif'}
+                  </span>
+                </div>
+              )}
+
+              {/* Form 1: Token Bot Telegram */}
+              <form
+                onSubmit={(e) => void handleSaveTelegramToken(e)}
+                className="pt-4 border-t border-slate-100 space-y-2.5"
+              >
+                <label
+                  htmlFor="telegram-bot-token-input"
+                  className="block text-xs font-semibold text-slate-800"
+                >
+                  Token Bot Telegram (<span className="font-mono">TELEGRAM_BOT_TOKEN</span>)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      id="telegram-bot-token-input"
+                      type={showTelegramTokenInput ? 'text' : 'password'}
+                      value={telegramTokenInput}
+                      onChange={(e) => {
+                        setTelegramTokenInput(e.target.value);
+                        if (telegramFeedback) setTelegramFeedback(null);
+                      }}
+                      autoComplete="off"
+                      placeholder="Tempel Token Bot baru dari @BotFather (123456:AAH...)"
+                      className={`w-full rounded-xl border border-slate-300 bg-white pl-3.5 pr-11 py-2.5 min-h-[42px] text-base sm:text-xs font-mono text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowTelegramTokenInput((v) => !v)}
+                      aria-label={
+                        showTelegramTokenInput
+                          ? 'Sembunyikan Token Bot'
+                          : 'Tampilkan Token Bot'
+                      }
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-lg"
+                    >
+                      {showTelegramTokenInput ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="submit"
+                      disabled={
+                        isSavingTelegram !== null || !telegramTokenInput.trim()
+                      }
+                      className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap disabled:opacity-50 ${accent.primaryBtnClass}`}
+                    >
+                      {isSavingTelegram === 'token' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      <span>Simpan Token</span>
+                    </button>
+                    {telegramSettings?.telegramConfigured && (
+                      <button
+                        type="button"
+                        disabled={isSavingTelegram !== null}
+                        onClick={() => void handleClearTelegramToken()}
+                        title="Hapus TELEGRAM_BOT_TOKEN"
+                        aria-label="Hapus TELEGRAM_BOT_TOKEN"
+                        className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl border border-slate-300 bg-white text-slate-500 hover:text-red-700 hover:bg-red-50 hover:border-red-200 transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Token otomatis diverifikasi ke server Telegram sebelum
+                  disimpan. Token lama tidak ditampilkan utuh demi keamanan.
+                </p>
+              </form>
+
+              {/* Form 2: Chat ID yang Diizinkan */}
+              <form
+                onSubmit={(e) => void handleSaveTelegramChatIds(e)}
+                className="pt-4 border-t border-slate-100 space-y-2.5"
+              >
+                <label
+                  htmlFor="telegram-chat-ids-input"
+                  className="block text-xs font-semibold text-slate-800"
+                >
+                  Chat ID yang Diizinkan (<span className="font-mono">TELEGRAM_ALLOWED_CHAT_ID</span>)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="telegram-chat-ids-input"
+                    type="text"
+                    value={telegramChatIdsInput}
+                    onChange={(e) => {
+                      setTelegramChatIdsInput(e.target.value);
+                      if (telegramFeedback) setTelegramFeedback(null);
+                    }}
+                    placeholder="Contoh: 123456789 atau 123456789, 987654321"
+                    className={`flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[42px] text-base sm:text-xs font-mono text-slate-900 placeholder:text-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={isSavingTelegram !== null}
+                    className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${accent.primaryBtnClass}`}
+                  >
+                    {isSavingTelegram === 'chatIds' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Simpan Chat ID</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Jika ada lebih dari satu pengguna (misalnya HP Suami &amp; HP
+                  Istri), pisahkan masing-masing Chat ID dengan tanda koma.
+                </p>
+              </form>
+
+              {telegramFeedback && (
+                <div
+                  role={telegramFeedback.tone === 'error' ? 'alert' : 'status'}
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed flex items-center gap-2 ${
+                    telegramFeedback.tone === 'error'
+                      ? 'border-red-200 bg-red-50 text-red-800'
+                      : telegramFeedback.tone === 'warning'
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  {telegramFeedback.tone === 'success' && (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  )}
+                  <span>{telegramFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                  Belum mengaktifkan trigger polling / webhook Bot Telegram?
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenWriteSetup}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold transition-colors"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Panduan Setup Bot</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ==================== TAB 6: RIWAYAT LOG PERUBAHAN ==================== */}
+      {activeTab === 'log' && (
+        <section className={`border rounded-2xl p-4 sm:p-6 ${cardClass}`}>
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-200">
               <div className="min-w-0">
                 <h3 className="text-base font-semibold text-slate-900">
@@ -3071,7 +5023,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </>
             )}
           </section>
-        </div>
       )}
     </>
   );
@@ -3192,7 +5143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div
           role="tablist"
           aria-label="Bagian Pengaturan"
-          className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto"
+          className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto sm:flex-wrap"
         >
           {subTabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -3265,6 +5216,112 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-lg w-full overflow-hidden shadow-2xl max-h-[88dvh] flex flex-col"
             >
               {restoreModalBody}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      {/* Delete or Reset AI Rule Confirmation Modal */}
+      <AnimatePresence>
+        {(deleteAiRuleTarget || confirmResetAiRules) && (
+          <motion.div
+            key="ai-rule-confirm-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-900/50 backdrop-blur-xs sm:p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ai-rule-confirm-title"
+          >
+            <motion.div
+              key="ai-rule-confirm-panel"
+              initial={{ opacity: 0, y: 20, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 16, scale: 0.985 }}
+              transition={SPRING_SHEET}
+              className="bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl max-w-md w-full overflow-hidden shadow-2xl flex flex-col"
+            >
+              <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto mt-2.5 mb-0.5 sm:hidden shrink-0" />
+              <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <h3
+                  id="ai-rule-confirm-title"
+                  className="text-base font-semibold text-slate-900 truncate"
+                >
+                  {deleteAiRuleTarget
+                    ? 'Hapus Aturan AI'
+                    : 'Reset ke Aturan Bawaan'}
+                </h3>
+                <button
+                  type="button"
+                  disabled={isProcessingAiRuleModal}
+                  onClick={() => {
+                    setDeleteAiRuleTarget(null);
+                    setConfirmResetAiRules(false);
+                  }}
+                  aria-label="Tutup dialog"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="px-4 sm:px-6 py-4 space-y-2 text-sm text-slate-600 leading-relaxed">
+                {deleteAiRuleTarget ? (
+                  <>
+                    <p>
+                      Hapus aturan{' '}
+                      <strong className="text-slate-900">
+                        {deleteAiRuleTarget.title}
+                      </strong>{' '}
+                      dari sheet ATURAN_AI?
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Jika hanya ingin menonaktifkan sementara, gunakan tombol
+                      geser ON/OFF tanpa menghapusnya.
+                    </p>
+                  </>
+                ) : (
+                  <p>
+                    Semua aturan saat ini akan diganti kembali ke 5 aturan
+                    bawaan standar aplikasi (Pemisahan Item, Perkalian @/-an,
+                    Prioritas Penerima, Tanggal Kontekstual, dan Gaya Alasan).
+                  </p>
+                )}
+              </div>
+              <div className="px-4 sm:px-6 py-4 pb-safe bg-slate-50 border-t border-slate-200 grid grid-cols-2 sm:flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={isProcessingAiRuleModal}
+                  onClick={() => {
+                    setDeleteAiRuleTarget(null);
+                    setConfirmResetAiRules(false);
+                  }}
+                  className="px-4 py-2.5 min-h-[44px] text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={isProcessingAiRuleModal}
+                  onClick={() =>
+                    void (deleteAiRuleTarget
+                      ? handleConfirmDeleteAiRule()
+                      : handleConfirmResetAiRules())
+                  }
+                  className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-sm font-semibold text-white rounded-xl transition-colors disabled:opacity-60 ${
+                    deleteAiRuleTarget
+                      ? 'bg-red-600 hover:bg-red-700'
+                      : accent.primaryBtnClass
+                  }`}
+                >
+                  {isProcessingAiRuleModal && (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  )}
+                  <span>
+                    {deleteAiRuleTarget ? 'Ya, Hapus' : 'Ya, Reset'}
+                  </span>
+                </button>
+              </div>
             </motion.div>
           </motion.div>
         )}

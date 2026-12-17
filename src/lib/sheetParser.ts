@@ -1,4 +1,6 @@
 import {
+  AiInputRule,
+  AiRuleCatalog,
   CategoryAggregate,
   CategoryCatalog,
   CategoryRule,
@@ -14,6 +16,7 @@ export const TARGET_SPREADSHEET_ID = '';
 export const EXPENSE_SHEET_TITLE = 'input PENGELUARAN';
 export const INCOME_SHEET_TITLE = 'input PEMASUKAN';
 export const CATEGORY_SHEET_TITLE = 'KATEGORI';
+export const AI_RULE_SHEET_TITLE = 'ATURAN_AI';
 export const LOG_SHEET_TITLE = 'LogData';
 
 export function normalizeHeader(text: string): string {
@@ -196,6 +199,46 @@ export function parseCategorySheetAB(rows: string[][]): CategoryCatalog {
     rules,
     categories: rules.map((r) => r.name),
   };
+}
+
+export function parseAiRuleSheetABC(rows: string[][]): AiRuleCatalog {
+  if (rows.length === 0) {
+    return { rules: [] };
+  }
+
+  const colA0 = normalizeHeader(String(rows[0]?.[0] || ''));
+  const colB0 = normalizeHeader(String(rows[0]?.[1] || ''));
+  const hasHeader =
+    colA0.includes('judul') ||
+    colA0 === 'aturan' ||
+    colB0.includes('isi aturan') ||
+    colB0.includes('aturan');
+
+  const startIdx = hasHeader ? 1 : 0;
+  const rules: AiInputRule[] = [];
+
+  for (let i = startIdx; i < rows.length; i++) {
+    const title = String(rows[i]?.[0] || '').trim();
+    const instruction = String(rows[i]?.[1] || '').trim();
+    const enabledRaw = String(rows[i]?.[2] || '').trim().toLowerCase();
+    if (!title && !instruction) continue;
+    const enabled =
+      !enabledRaw ||
+      (enabledRaw !== 'nonaktif' &&
+        enabledRaw !== 'tidak' &&
+        enabledRaw !== 'false' &&
+        enabledRaw !== '0' &&
+        enabledRaw !== 'off' &&
+        enabledRaw !== 'no');
+    rules.push({
+      title: title || `Aturan #${i + 1}`,
+      instruction,
+      enabled,
+      rowIndex: i + 1,
+    });
+  }
+
+  return { rules };
 }
 
 function findHeaderRowIndex(rows: string[][], expectedColCount: number): number {
