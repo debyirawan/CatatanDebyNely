@@ -6,6 +6,7 @@ export type DensityMode = 'comfortable' | 'compact';
 export type CardRadiusMode = 'sharp' | 'rounded' | 'soft' | 'pill';
 export type FontStyleMode = 'default' | 'modern' | 'mono' | 'serif';
 export type BrandIconKey =
+  | 'logo'
   | 'wallet'
   | 'piggy'
   | 'store'
@@ -94,7 +95,7 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   cardRadius: 'rounded',
   fontStyle: 'default',
   density: 'comfortable',
-  brandIcon: 'wallet',
+  brandIcon: 'logo',
   showKpiCards: true,
   showCharts: true,
   sessionDurationMinutes: DEFAULT_SESSION_DURATION_MINUTES,
@@ -231,6 +232,7 @@ export const FONT_STYLE_OPTIONS: { key: FontStyleMode; label: string }[] = [
 ];
 
 const VALID_BRAND_ICONS: BrandIconKey[] = [
+  'logo',
   'wallet',
   'piggy',
   'store',
@@ -441,10 +443,22 @@ export function loadSavedAppearance(): AppearanceSettings {
         parsed.density === 'compact' || parsed.density === 'comfortable'
           ? parsed.density
           : DEFAULT_APPEARANCE.density,
-      brandIcon:
-        parsed.brandIcon && VALID_BRAND_ICONS.includes(parsed.brandIcon)
+      brandIcon: (() => {
+        const migratedKey = 'bukukas_custom_logo_migrated_v2';
+        try {
+          if (localStorage.getItem(migratedKey) !== '1') {
+            localStorage.setItem(migratedKey, '1');
+            const updated = { ...parsed, brandIcon: 'logo' };
+            localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(updated));
+            return 'logo' as BrandIconKey;
+          }
+        } catch {
+          // ignore storage errors
+        }
+        return parsed.brandIcon && VALID_BRAND_ICONS.includes(parsed.brandIcon)
           ? parsed.brandIcon
-          : DEFAULT_APPEARANCE.brandIcon,
+          : DEFAULT_APPEARANCE.brandIcon;
+      })(),
       showKpiCards:
         typeof parsed.showKpiCards === 'boolean'
           ? parsed.showKpiCards

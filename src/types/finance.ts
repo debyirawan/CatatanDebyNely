@@ -86,6 +86,8 @@ export interface AiRuleCatalog {
 export interface BootstrapPayload {
   spreadsheetTitle: string;
   spreadsheetId: string;
+  spreadsheetUrl?: string;
+  scriptEditorUrl?: string;
   expenseTabTitle: string;
   incomeTabTitle: string;
   categoryTabTitle: string;

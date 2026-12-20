@@ -25,6 +25,7 @@ import {
 } from '../lib/formatters';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
+import { SimpleSelect } from './SimpleSelect';
 
 const WEEKDAY_SHORT = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
 
@@ -952,23 +953,22 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   >
                     Bulan Pembanding (Awal)
                   </label>
-                  <select
+                  <SimpleSelect
                     id="compare-month-a"
+                    searchable={comparisonMonthlyBuckets.length >= 8}
+                    searchPlaceholder="Cari bulan..."
                     value={compareMonthA}
-                    onChange={(e) => {
+                    onChange={(val) => {
                       hasUserPickedCompareRef.current = true;
-                      setCompareMonthA(e.target.value);
+                      setCompareMonthA(val);
                     }}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                  >
-                    {[...comparisonMonthlyBuckets].reverse().map((m) => (
-                      <option key={`a-${m.monthKey}`} value={m.monthKey}>
-                        {m.label}
-                        {m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (
-                        {m.expenseCount + m.incomeCount} transaksi)
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel="Bulan Pembanding (Awal)"
+                    options={[...comparisonMonthlyBuckets].reverse().map((m) => ({
+                      value: m.monthKey,
+                      label: `${m.label}${m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (${m.expenseCount + m.incomeCount} transaksi)`,
+                    }))}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                  />
                 </div>
 
                 <button
@@ -994,23 +994,22 @@ export const DashboardCharts: React.FC<DashboardChartsProps> = ({
                   >
                     Bulan Utama (Dibandingkan)
                   </label>
-                  <select
+                  <SimpleSelect
                     id="compare-month-b"
+                    searchable={comparisonMonthlyBuckets.length >= 8}
+                    searchPlaceholder="Cari bulan..."
                     value={compareMonthB}
-                    onChange={(e) => {
+                    onChange={(val) => {
                       hasUserPickedCompareRef.current = true;
-                      setCompareMonthB(e.target.value);
+                      setCompareMonthB(val);
                     }}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                  >
-                    {[...comparisonMonthlyBuckets].reverse().map((m) => (
-                      <option key={`b-${m.monthKey}`} value={m.monthKey}>
-                        {m.label}
-                        {m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (
-                        {m.expenseCount + m.incomeCount} transaksi)
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel="Bulan Utama (Dibandingkan)"
+                    options={[...comparisonMonthlyBuckets].reverse().map((m) => ({
+                      value: m.monthKey,
+                      label: `${m.label}${m.monthKey === currentMonthKey ? ' (Bulan ini)' : ''} (${m.expenseCount + m.incomeCount} transaksi)`,
+                    }))}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-medium text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                  />
                 </div>
               </div>
 

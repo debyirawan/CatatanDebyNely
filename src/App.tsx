@@ -114,6 +114,8 @@ import {
   BatchMutationModal,
   BatchUpdateItemPayload,
 } from './components/BatchMutationModal';
+import { SimpleSelect } from './components/SimpleSelect';
+import { SimpleDatePicker } from './components/SimpleDatePicker';
 import { WriteSetupModal } from './components/WriteSetupModal';
 import { LoginGate } from './components/LoginGate';
 import { BrandAvatar } from './components/ThemeSettingsModal';
@@ -2857,24 +2859,26 @@ export default function App() {
                       </div>
 
                       <div className="flex items-center gap-2 lg:hidden">
-                        <select
-                          aria-label="Filter periode"
+                        <SimpleSelect
+                          ariaLabel="Filter periode"
+                          searchable={false}
                           value={filters.period}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             setFilters((prev) => ({
                               ...prev,
-                              period: e.target.value as PeriodPreset,
+                              period: val as PeriodPreset,
                             }))
                           }
-                          className={`flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                        >
-                          <option value="this-month">Bulan Ini</option>
-                          <option value="last-month">Bulan Lalu</option>
-                          <option value="last-3-months">3 Bulan Terakhir</option>
-                          <option value="this-year">Tahun Ini</option>
-                          <option value="all">Semua Periode</option>
-                          <option value="custom">Rentang Tanggal Kustom</option>
-                        </select>
+                          options={[
+                            { value: 'this-month', label: 'Bulan Ini' },
+                            { value: 'last-month', label: 'Bulan Lalu' },
+                            { value: 'last-3-months', label: '3 Bulan Terakhir' },
+                            { value: 'this-year', label: 'Tahun Ini' },
+                            { value: 'all', label: 'Semua Periode' },
+                            { value: 'custom', label: 'Rentang Tanggal Kustom' },
+                          ]}
+                          className={`flex-1 min-w-0 rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                        />
 
                         <button
                           type="button"
@@ -2894,62 +2898,67 @@ export default function App() {
 
                     {/* Desktop always-visible filter row */}
                     <div className="hidden lg:grid grid-cols-4 gap-2.5">
-                      <select
-                        aria-label="Filter periode desktop"
+                      <SimpleSelect
+                        ariaLabel="Filter periode desktop"
+                        searchable={false}
                         value={filters.period}
-                        onChange={(e) =>
+                        onChange={(val) =>
                           setFilters((prev) => ({
                             ...prev,
-                            period: e.target.value as PeriodPreset,
+                            period: val as PeriodPreset,
                           }))
                         }
-                        className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                      >
-                        <option value="this-month">Bulan Ini</option>
-                        <option value="last-month">Bulan Lalu</option>
-                        <option value="last-3-months">3 Bulan Terakhir</option>
-                        <option value="this-year">Tahun Ini</option>
-                        <option value="all">Semua Periode</option>
-                        <option value="custom">Rentang Tanggal Kustom</option>
-                      </select>
+                        options={[
+                          { value: 'this-month', label: 'Bulan Ini' },
+                          { value: 'last-month', label: 'Bulan Lalu' },
+                          { value: 'last-3-months', label: '3 Bulan Terakhir' },
+                          { value: 'this-year', label: 'Tahun Ini' },
+                          { value: 'all', label: 'Semua Periode' },
+                          { value: 'custom', label: 'Rentang Tanggal Kustom' },
+                        ]}
+                        className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                      />
 
                       {activeView === 'dashboard' && (
-                        <select
-                          aria-label="Filter jenis transaksi desktop"
+                        <SimpleSelect
+                          ariaLabel="Filter jenis transaksi desktop"
+                          searchable={false}
                           value={filters.type}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             setFilters((prev) => ({
                               ...prev,
-                              type: e.target.value as 'all' | TransactionType,
+                              type: val as 'all' | TransactionType,
                             }))
                           }
-                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                        >
-                          <option value="all">Semua Jenis</option>
-                          <option value="pengeluaran">Pengeluaran</option>
-                          <option value="pemasukan">Pemasukan</option>
-                        </select>
+                          options={[
+                            { value: 'all', label: 'Semua Jenis' },
+                            { value: 'pengeluaran', label: 'Pengeluaran' },
+                            { value: 'pemasukan', label: 'Pemasukan' },
+                          ]}
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                        />
                       )}
 
                       {activeView !== 'pemasukan' && (
-                        <select
-                          aria-label="Filter kategori desktop"
+                        <SimpleSelect
+                          ariaLabel="Filter kategori desktop"
+                          searchable
+                          searchPlaceholder="Cari kategori..."
                           value={filters.category}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             setFilters((prev) => ({
                               ...prev,
-                              category: e.target.value,
+                              category: val,
                             }))
                           }
-                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                        >
-                          <option value="all">Semua Kategori (Kolom A)</option>
-                          {(bootstrap?.categories.categories || []).map((cat) => (
-                            <option key={cat} value={cat}>
-                              {cat}
-                            </option>
-                          ))}
-                        </select>
+                          options={[
+                            { value: 'all', label: 'Semua Kategori' },
+                            ...(bootstrap?.categories.categories || []).map(
+                              (cat) => ({ value: cat, label: cat }),
+                            ),
+                          ]}
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                        />
                       )}
 
                       {hasNonDefaultFilters && (
@@ -2975,42 +2984,45 @@ export default function App() {
                           className="lg:hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5"
                         >
                           {activeView === 'dashboard' && (
-                            <select
-                              aria-label="Filter jenis transaksi"
+                            <SimpleSelect
+                              ariaLabel="Filter jenis transaksi"
+                              searchable={false}
                               value={filters.type}
-                              onChange={(e) =>
+                              onChange={(val) =>
                                 setFilters((prev) => ({
                                   ...prev,
-                                  type: e.target.value as 'all' | TransactionType,
+                                  type: val as 'all' | TransactionType,
                                 }))
                               }
-                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                            >
-                              <option value="all">Semua Jenis</option>
-                              <option value="pengeluaran">Pengeluaran</option>
-                              <option value="pemasukan">Pemasukan</option>
-                            </select>
+                              options={[
+                                { value: 'all', label: 'Semua Jenis' },
+                                { value: 'pengeluaran', label: 'Pengeluaran' },
+                                { value: 'pemasukan', label: 'Pemasukan' },
+                              ]}
+                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                            />
                           )}
 
                           {activeView !== 'pemasukan' && (
-                            <select
-                              aria-label="Filter kategori"
+                            <SimpleSelect
+                              ariaLabel="Filter kategori"
+                              searchable
+                              searchPlaceholder="Cari kategori..."
                               value={filters.category}
-                              onChange={(e) =>
+                              onChange={(val) =>
                                 setFilters((prev) => ({
                                   ...prev,
-                                  category: e.target.value,
+                                  category: val,
                                 }))
                               }
-                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-800 ${accent.ringFocusClass} focus:outline-none`}
-                            >
-                              <option value="all">Semua Kategori (Kolom A)</option>
-                              {(bootstrap?.categories.categories || []).map((cat) => (
-                                <option key={cat} value={cat}>
-                                  {cat}
-                                </option>
-                              ))}
-                            </select>
+                              options={[
+                                { value: 'all', label: 'Semua Kategori' },
+                                ...(bootstrap?.categories.categories || []).map(
+                                  (cat) => ({ value: cat, label: cat }),
+                                ),
+                              ]}
+                              className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
+                            />
                           )}
 
                           {hasNonDefaultFilters && (
@@ -3028,29 +3040,31 @@ export default function App() {
 
                     {filters.period === 'custom' && (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <input
-                          type="date"
-                          aria-label="Tanggal mulai"
+                        <SimpleDatePicker
+                          ariaLabel="Tanggal mulai"
+                          placeholder="Dari tanggal"
+                          allowClear
                           value={filters.customStart}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             setFilters((prev) => ({
                               ...prev,
-                              customStart: e.target.value,
+                              customStart: val,
                             }))
                           }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm font-mono text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
                         />
-                        <input
-                          type="date"
-                          aria-label="Tanggal selesai"
+                        <SimpleDatePicker
+                          ariaLabel="Tanggal selesai"
+                          placeholder="Sampai tanggal"
+                          allowClear
                           value={filters.customEnd}
-                          onChange={(e) =>
+                          onChange={(val) =>
                             setFilters((prev) => ({
                               ...prev,
-                              customEnd: e.target.value,
+                              customEnd: val,
                             }))
                           }
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-800"
+                          className={`w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm font-mono text-slate-800 hover:border-slate-400 ${accent.ringFocusClass} focus:outline-none`}
                         />
                       </div>
                     )}
@@ -3442,6 +3456,7 @@ export default function App() {
           defaultType={defaultDrawerType}
           categories={bootstrap.categories}
           aiRules={bootstrap.aiRules?.rules}
+          existingTransactions={transactions}
           appsScriptUrl={appsScriptUrl}
           isSaving={isSavingBatch}
           onClose={() => setDrawerOpen(false)}

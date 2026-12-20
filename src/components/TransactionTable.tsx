@@ -18,6 +18,7 @@ import { TransactionRecord } from '../types/finance';
 import { formatDisplayDate, formatIDR } from '../lib/formatters';
 import { EASE_OUT_EXPO } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
+import { SimpleSelect } from './SimpleSelect';
 
 interface TransactionTableProps {
   transactions: TransactionRecord[];
@@ -168,21 +169,21 @@ export const TransactionTable: React.FC<TransactionTableProps> = ({
         <label htmlFor="rows-per-page" className="text-slate-500">
           Tampil:
         </label>
-        <select
+        <SimpleSelect
           id="rows-per-page"
+          searchable={false}
           value={String(pageSize)}
-          onChange={(e) => {
-            setPageSize(Number(e.target.value) || 25);
+          onChange={(val) => {
+            setPageSize(Number(val) || 25);
             setCurrentPage(1);
           }}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 focus:border-[#1E3A8A] focus:outline-none"
-        >
-          {PAGE_SIZE_OPTIONS.map((opt) => (
-            <option key={opt} value={String(opt)}>
-              {opt} baris
-            </option>
-          ))}
-        </select>
+          ariaLabel="Jumlah baris per halaman"
+          options={PAGE_SIZE_OPTIONS.map((opt) => ({
+            value: String(opt),
+            label: `${opt} baris`,
+          }))}
+          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+        />
         <span className="text-slate-500 font-mono tabular-nums">
           {startItemNum}–{endItemNum} dari {transactions.length}
         </span>

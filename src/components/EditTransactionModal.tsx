@@ -4,6 +4,8 @@ import { X } from 'lucide-react';
 import { CategoryCatalog, TransactionRecord } from '../types/finance';
 import { formatIDR, getTodayISO } from '../lib/formatters';
 import { EASE_OUT_EXPO, SPRING_SHEET } from '../lib/motionPresets';
+import { SimpleSelect } from './SimpleSelect';
+import { SimpleDatePicker } from './SimpleDatePicker';
 
 interface EditTransactionModalProps {
   record: TransactionRecord | null;
@@ -134,13 +136,12 @@ export const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                       >
                         Tanggal (Kolom A)
                       </label>
-                      <input
+                      <SimpleDatePicker
                         id="edit-date"
-                        type="date"
                         value={date}
-                        onChange={(e) => setDate(e.target.value)}
-                        required
-                        className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                        onChange={(val) => setDate(val)}
+                        ariaLabel="Tanggal transaksi"
+                        className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm font-mono text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
                       />
                     </div>
 
@@ -152,19 +153,19 @@ export const EditTransactionModal: React.FC<EditTransactionModalProps> = ({
                         >
                           Kategori (Kolom A · Sheet Kategori)
                         </label>
-                        <select
+                        <SimpleSelect
                           id="edit-category"
                           value={category}
-                          onChange={(e) => setCategory(e.target.value)}
-                          required
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-base sm:text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                        >
-                          {categoryOptions.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setCategory(val)}
+                          ariaLabel="Kategori"
+                          searchable
+                          searchPlaceholder="Cari kategori..."
+                          options={categoryOptions.map((opt) => ({
+                            value: opt,
+                            label: opt,
+                          }))}
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 min-h-[44px] text-sm text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                        />
                       </div>
                     ) : (
                       <div>

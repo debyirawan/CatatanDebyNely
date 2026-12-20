@@ -50,6 +50,8 @@ interface CachedSpreadsheetData {
   loadedAt: string;
   spreadsheetTitle: string;
   spreadsheetId: string;
+  spreadsheetUrl?: string;
+  scriptEditorUrl?: string;
   hasCustomSpreadsheetTarget: boolean;
   categories: CategoryCatalog;
   aiRules: AiRuleCatalog;
@@ -98,6 +100,8 @@ interface ReadAllResponse {
   revision?: string;
   spreadsheetTitle?: string;
   spreadsheetId?: string;
+  spreadsheetUrl?: string;
+  scriptEditorUrl?: string;
   hasCustomSpreadsheetTarget?: boolean;
   categoryRows?: string[][];
   aiRuleRows?: string[][];
@@ -143,6 +147,8 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
   revision?: string;
   spreadsheetTitle: string;
   spreadsheetId: string;
+  spreadsheetUrl?: string;
+  scriptEditorUrl?: string;
   hasCustomSpreadsheetTarget: boolean;
   aiRulesSupported: boolean;
   categoryRows: string[][];
@@ -174,6 +180,16 @@ async function fetchSpreadsheetMatrices(appsScriptUrl?: string): Promise<{
           ? res.spreadsheetTitle.trim()
           : 'Spreadsheet Keuangan',
       spreadsheetId: '',
+      spreadsheetUrl:
+        typeof res.spreadsheetUrl === 'string' &&
+        res.spreadsheetUrl.startsWith('https://docs.google.com/spreadsheets/')
+          ? res.spreadsheetUrl.trim()
+          : undefined,
+      scriptEditorUrl:
+        typeof res.scriptEditorUrl === 'string' &&
+        res.scriptEditorUrl.startsWith('https://script.google.com/d/')
+          ? res.scriptEditorUrl.trim()
+          : undefined,
       hasCustomSpreadsheetTarget: Boolean(res.hasCustomSpreadsheetTarget),
       aiRulesSupported: Array.isArray(res.aiRuleRows),
       categoryRows: Array.isArray(res.categoryRows) ? res.categoryRows : [],
@@ -266,6 +282,8 @@ async function loadAndCacheSpreadsheet(
       loadedAt: new Date().toISOString(),
       spreadsheetTitle: matrices.spreadsheetTitle,
       spreadsheetId: matrices.spreadsheetId,
+      spreadsheetUrl: matrices.spreadsheetUrl,
+      scriptEditorUrl: matrices.scriptEditorUrl,
       hasCustomSpreadsheetTarget: matrices.hasCustomSpreadsheetTarget,
       categories,
       aiRules,
@@ -300,6 +318,8 @@ export async function loadBootstrapData(
   return {
     spreadsheetTitle: cached.spreadsheetTitle,
     spreadsheetId: cached.spreadsheetId,
+    spreadsheetUrl: cached.spreadsheetUrl,
+    scriptEditorUrl: cached.scriptEditorUrl,
     expenseTabTitle: EXPENSE_SHEET_TITLE,
     incomeTabTitle: INCOME_SHEET_TITLE,
     categoryTabTitle: CATEGORY_SHEET_TITLE,

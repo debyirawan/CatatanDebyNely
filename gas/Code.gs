@@ -3106,12 +3106,353 @@ function editTelegramMessage_(botToken, chatId, messageId, htmlText, replyMarkup
   return callTelegramApi_(botToken, 'editMessageText', payload);
 }
 
+var DUPLICATE_DATE_WINDOW_DAYS_ = 3;
+
+var DUPLICATE_FILLER_WORDS_ = {
+  beli: true, bayar: true, buat: true, untuk: true, ke: true, dari: true,
+  di: true, pada: true, dan: true, atau: true, yang: true, yg: true,
+  sama: true, dengan: true, jajan: true, makan: true, minum: true,
+  tf: true, transfer: true, kirim: true, isi: true, nya: true,
+  hari: true, ini: true, tadi: true, kemarin: true, via: true,
+  pakai: true, pake: true
+};
+
+function normalizeDupText_(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getDupCoreTokens_(normalized) {
+  if (!normalized) return [];
+  var parts = normalized.split(' ');
+  var all = [];
+  var core = [];
+  for (var i = 0; i < parts.length; i++) {
+    var w = parts[i];
+    if (w.length < 2) continue;
+    all.push(w);
+    if (!DUPLICATE_FILLER_WORDS_[w]) core.push(w);
+  }
+  return core.length > 0 ? core : all;
+}
+
+function levenshteinDistGas_(a, b) {
+  if (a === b) return 0;
+  var la = a.length;
+  var lb = b.length;
+  if (la === 0) return lb;
+  if (lb === 0) return la;
+  var prev = new Array(lb + 1);
+  var curr = new Array(lb + 1);
+  for (var j = 0; j <= lb; j++) prev[j] = j;
+  for (var i = 1; i <= la; i++) {
+    curr[0] = i;
+    var ca = a.charCodeAt(i - 1);
+    for (var k = 1; k <= lb; k++) {
+      var cost = ca === b.charCodeAt(k - 1) ? 0 : 1;
+      var del = prev[k] + 1;
+      var ins = curr[k - 1] + 1;
+      var sub = prev[k - 1] + cost;
+      curr[k] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    var tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[lb];
+}
+
+function areDupTokensSimilar_(a, b) {
+  if (a === b) return true;
+  var maxLen = a.length > b.length ? a.length : b.length;
+  var minLen = a.length < b.length ? a.length : b.length;
+  if (minLen >= 4 && (a.indexOf(b) !== -1 || b.indexOf(a) !== -1)) return true;
+  if (maxLen < 4) return false;
+  var allowedDist = maxLen >= 7 ? 2 : 1;
+  if (Math.abs(a.length - b.length) > allowedDist) return false;
+  return levenshteinDistGas_(a, b) <= allowedDist;
+}
+
+function computeDupDescriptionSimilarity_(descA, descB) {
+  var normA = normalizeDupText_(descA);
+  var normB = normalizeDupText_(descB);
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+
+  var coreA = getDupCoreTokens_(normA);
+  var coreB = getDupCoreTokens_(normB);
+  var sortedA = coreA.slice().sort().join(' ');
+  var sortedB = coreB.slice().sort().join(' ');
+  if (sortedA && sortedA === sortedB) return 0.98;
+
+  var score = 0;
+  var maxStrLen = normA.length > normB.length ? normA.length : normB.length;
+  if (maxStrLen > 0) {
+    var dist = levenshteinDistGas_(normA, normB);
+    var levScore = 1 - dist / maxStrLen;
+    if (levScore > score) score = levScore;
+  }
+
+  var minStrLen = normA.length < normB.length ? normA.length : normB.length;
+  if (minStrLen >= 4 && (normA.indexOf(normB) !== -1 || normB.indexOf(normA) !== -1)) {
+    if (0.86 > score) score = 0.86;
+  }
+
+  if (coreA.length > 0 && coreB.length > 0) {
+    var usedB = new Array(coreB.length);
+    var matched = 0;
+    for (var i = 0; i < coreA.length; i++) {
+      var foundIdx = -1;
+      for (var j = 0; j < coreB.length; j++) {
+        if (usedB[j]) continue;
+        if (areDupTokensSimilar_(coreA[i], coreB[j])) {
+          foundIdx = j;
+          break;
+        }
+      }
+      if (foundIdx >= 0) {
+        usedB[foundIdx] = true;
+        matched += 1;
+      }
+    }
+    if (matched > 0) {
+      var union = coreA.length + coreB.length - matched;
+      var jaccard = union > 0 ? matched / union : 0;
+      var minTokLen = coreA.length < coreB.length ? coreA.length : coreB.length;
+      var containment = minTokLen > 0 ? matched / minTokLen : 0;
+      var contWeighted = minTokLen >= 2 ? containment * 0.85 : containment * 0.72;
+      var blended = jaccard > contWeighted ? jaccard : contWeighted;
+      if (blended > score) score = blended;
+    }
+  }
+
+  if (score > 1) return 1;
+  if (score < 0) return 0;
+  return score;
+}
+
+function parseIsoDateToUtcDayGas_(iso) {
+  var s = String(iso || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  var parts = s.split('-');
+  var y = Number(parts[0]);
+  var m = Number(parts[1]);
+  var d = Number(parts[2]);
+  if (!y || !m || !d) return null;
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+function evaluateDupCandidateGas_(dType, dAmt, dDay, dDesc, cType, cAmt, cDate, cDesc) {
+  if (dType !== cType) return null;
+  if (!isFinite(dAmt) || !isFinite(cAmt) || dAmt <= 0 || cAmt <= 0) return null;
+  if (Math.round(dAmt) !== Math.round(cAmt)) return null;
+
+  var cDay = parseIsoDateToUtcDayGas_(cDate);
+  if (cDay === null) return null;
+
+  var dayDiff = Math.abs(dDay - cDay);
+  if (dayDiff > DUPLICATE_DATE_WINDOW_DAYS_) return null;
+
+  var normD = normalizeDupText_(dDesc);
+  var normC = normalizeDupText_(cDesc);
+
+  if (!normD && !normC) {
+    if (dayDiff === 0) {
+      return {
+        conf: 'medium',
+        sim: 0.6,
+        dayDiff: dayDiff,
+        reason: 'tanggal, jenis & nominal sama'
+      };
+    }
+    return null;
+  }
+
+  if (!normD || !normC) return null;
+
+  var sim = computeDupDescriptionSimilarity_(normD, normC);
+  var isHigh =
+    (dayDiff === 0 && sim >= 0.72) ||
+    (dayDiff <= 1 && sim >= 0.85) ||
+    (dayDiff <= DUPLICATE_DATE_WINDOW_DAYS_ && sim >= 0.95);
+  var isMedium =
+    (dayDiff === 0 && sim >= 0.45) ||
+    (dayDiff <= DUPLICATE_DATE_WINDOW_DAYS_ && sim >= 0.55);
+
+  if (!isHigh && !isMedium) return null;
+
+  var dayLabel = dayDiff === 0 ? 'tanggal sama' : ('selisih ' + dayDiff + ' hari');
+  var reason = sim >= 0.95
+    ? ('nominal & keterangan sama, ' + dayLabel)
+    : ('mirip ' + Math.round(sim * 100) + '%, ' + dayLabel);
+
+  return {
+    conf: isHigh ? 'high' : 'medium',
+    sim: sim,
+    dayDiff: dayDiff,
+    reason: reason
+  };
+}
+
+function annotateTelegramDraftDuplicates_(ss, items) {
+  if (!items || !items.length) return;
+  var existing = [];
+  if (ss) {
+    try {
+      existing = readAllTelegramTxRows_(ss);
+    } catch (errReadDup) {
+      existing = [];
+    }
+  }
+
+  for (var i = 0; i < items.length; i++) {
+    var d = items[i];
+    var dType = d.type === 'pemasukan' ? 'pemasukan' : 'pengeluaran';
+    var dAmt = Number(d.amount) || 0;
+    var dDay = parseIsoDateToUtcDayGas_(d.date);
+    var matches = [];
+
+    if (dAmt > 0 && dDay !== null) {
+      for (var e = 0; e < existing.length; e++) {
+        var tx = existing[e];
+        var txType = tx.kind === 'I' ? 'pemasukan' : 'pengeluaran';
+        var ev = evaluateDupCandidateGas_(dType, dAmt, dDay, d.description, txType, Number(tx.amt) || 0, tx.dateIso, tx.desc);
+        if (!ev) continue;
+        matches.push({
+          src: 'existing',
+          conf: ev.conf,
+          sim: ev.sim,
+          dayDiff: ev.dayDiff,
+          date: tx.dateIso,
+          cat: tx.cat || '',
+          amt: Number(tx.amt) || 0,
+          desc: String(tx.desc || '').slice(0, 60),
+          reason: ev.reason
+        });
+      }
+
+      for (var j = 0; j < items.length; j++) {
+        if (j === i) continue;
+        var o = items[j];
+        var oType = o.type === 'pemasukan' ? 'pemasukan' : 'pengeluaran';
+        var ev2 = evaluateDupCandidateGas_(dType, dAmt, dDay, d.description, oType, Number(o.amount) || 0, o.date, o.description);
+        if (!ev2) continue;
+        matches.push({
+          src: 'draft',
+          conf: ev2.conf,
+          sim: ev2.sim,
+          dayDiff: ev2.dayDiff,
+          date: o.date,
+          cat: o.category || '',
+          amt: Number(o.amount) || 0,
+          desc: String(o.description || '').slice(0, 60),
+          idx: j,
+          reason: ev2.reason + ' · item #' + (j + 1) + ' di pratinjau'
+        });
+      }
+    }
+
+    matches.sort(function(a, b) {
+      if (a.conf !== b.conf) return a.conf === 'high' ? -1 : 1;
+      if (a.dayDiff !== b.dayDiff) return a.dayDiff - b.dayDiff;
+      if (b.sim !== a.sim) return b.sim - a.sim;
+      return a.src === 'existing' ? -1 : 1;
+    });
+
+    if (matches.length > 0) {
+      d.dupMatches = matches.slice(0, 2);
+      d.dupTotal = matches.length;
+    } else {
+      delete d.dupMatches;
+      delete d.dupTotal;
+    }
+  }
+}
+
+var FOOD_CATEGORY_PATTERN_ = /\b(makan|makanan|minum|minuman|kuliner|jajan|jajanan|snack|cemilan|camilan|kopi|coffee|cafe|kafe|resto|restoran|warung|warteg|f&b|fnb|food|drink|beverage|sarapan|makan siang|makan malam|lunch|dinner|breakfast|bakery|roti|dessert|katering|catering)\b/i;
+
+var FOOD_DESC_PATTERN_ = /\b(?:makan|makanan|minum|minuman|nasi|mie|mi|bakso|soto|sate|ayam|ikan|bebek|daging|burger|pizza|pasta|ramen|sushi|seblak|pempek|siomay|batagor|cilok|gorengan|martabak|bubur|lontong|ketoprak|gado|pecel|rawon|rendang|gudeg|warteg|padang|geprek|penyet|rica|katsu|dimsum|kopi|coffee|latte|espresso|americano|cappuccino|teh|tea|matcha|boba|susu|milk|jus|juice|es\s+[a-z]{3,}|wedang|jamu|air\s+mineral|mineral|roti|kue|cake|donat|donut|pastry|croissant|biscuit|biskuit|snack|cemilan|camilan|jajan|bakpao|pisang|keripik|coklat|cokelat|permen|dessert|es\s+krim|ice\s+cream|gelato|pudding|puding|salad|sup|soup|sarapan|lunch|dinner|breakfast|brunch|cafe|kafe|resto|warung|angkr[i]?ngan|kantin|kedai|bakery|kuliner|mixue|kopken|janji\s*jiwa|fore|starbucks|kfc|mcd|hokben|richeese|solaria|gacoan|marugame|chatime|haus)(?:nya|ku|mu)?\b/i;
+
+var DINING_ALREADY_SPECIFIED_PATTERN_ = /\b(makan\s*di\s*tempat|dine\s*-?\s*in|bungkus|bawa\s*pulang|take\s*-?\s*away|go\s*-?\s*food|grab\s*-?\s*food|shopee\s*-?\s*food|deliver(y|i)|pesan\s*antar|ojol|pantry|dapur|masak\s*sendiri|sembako|beras|telur|minyak\s*goreng|gula|garam|bumbu|sayur|buah\s*pasar|belanja\s*bulanan|groceries|supermarket|indomaret|alfamart)\b/i;
+
+var NON_DINING_EXPENSE_PATTERN_ = /\b(galon|aqua\s*galon|gas\s*elpiji|lpg|tabung\s*gas|listrik|token|pulsa|kuota|internet|wifi|parkir|bensin|pertalite|pertamax|solar|tol|ojek|grab\s*bike|go\s*ride|go\s*car|grab\s*car|sabun|shampo|shampoo|detergen|deterjen|pasta\s*gigi|sikat\s*gigi|tisu|tissue)\b/i;
+
+var DINE_IN_CATEGORY_PATTERN_ = /(makan\s*di\s*tempat|dine\s*-?\s*in|di\s*tempat|ditempat)/i;
+
+var TAKEAWAY_CATEGORY_PATTERN_ = /(bungkus|take\s*-?\s*away|take\s*-?\s*out|bawa\s*pulang|dibungkus|to\s*-?\s*go)/i;
+
+function needsDiningModePromptGas_(item) {
+  if (!item || item.type === 'pemasukan') return false;
+  var desc = String(item.description || '').trim();
+  var cat = String(item.category || '').trim();
+  if (!desc && !cat) return false;
+  if (DINING_ALREADY_SPECIFIED_PATTERN_.test(desc)) return false;
+  if (desc && NON_DINING_EXPENSE_PATTERN_.test(desc)) return false;
+  if (cat && FOOD_CATEGORY_PATTERN_.test(cat)) return true;
+  if (cat && (DINE_IN_CATEGORY_PATTERN_.test(cat) || TAKEAWAY_CATEGORY_PATTERN_.test(cat))) return true;
+  if (desc && FOOD_DESC_PATTERN_.test(desc)) return true;
+  return /\bmakan\b|\bminum\b/i.test(cat + ' ' + desc);
+}
+
+function findDiningModeCategoryGas_(modeCode, rules) {
+  if (!rules || !rules.length) return null;
+  var targetPattern = modeCode === 'm' ? DINE_IN_CATEGORY_PATTERN_ : TAKEAWAY_CATEGORY_PATTERN_;
+  var oppositePattern = modeCode === 'm' ? TAKEAWAY_CATEGORY_PATTERN_ : DINE_IN_CATEGORY_PATTERN_;
+  var nameMatches = [];
+  for (var i = 0; i < rules.length; i++) {
+    var name = String((rules[i] && rules[i].name) || '').trim();
+    if (name && targetPattern.test(name) && !oppositePattern.test(name)) {
+      nameMatches.push(name);
+    }
+  }
+  if (nameMatches.length === 1) return nameMatches[0];
+  if (nameMatches.length > 1) {
+    nameMatches.sort(function(a, b) { return a.length - b.length; });
+    return nameMatches[0];
+  }
+  for (var j = 0; j < rules.length; j++) {
+    var guide = String((rules[j] && rules[j].guide) || '').trim();
+    if (guide && targetPattern.test(guide) && !oppositePattern.test(guide)) {
+      return String(rules[j].name || '').trim() || null;
+    }
+  }
+  return null;
+}
+
+function detectDiningModeFromDescriptionGas_(desc) {
+  var s = String(desc || '').trim();
+  if (!s) return null;
+  if (/\(\s*(makan\s*di\s*tempat|dine\s*-?\s*in)\s*\)/i.test(s)) return 'm';
+  if (/\(\s*(bungkus|take\s*-?\s*away)\s*\)/i.test(s)) return 'b';
+  return null;
+}
+
+function isDiningModeControllableGas_(item) {
+  if (!item || item.type === 'pemasukan') return false;
+  if (detectDiningModeFromDescriptionGas_(item.description) !== null) return true;
+  return needsDiningModePromptGas_(item);
+}
+
+function applyDiningModeToDescriptionGas_(desc, modeCode) {
+  var clean = String(desc || '')
+    .replace(/\s*\((makan\s*di\s*tempat|bungkus|dine\s*-?\s*in|take\s*-?\s*away)\)\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  var tag = modeCode === 'm' ? '(Makan di tempat)' : '(Bungkus)';
+  return clean ? (clean + ' ' + tag) : tag;
+}
+
 function buildTelegramPreviewMessage_(items, usedApi) {
   var expTotal = 0;
   var incTotal = 0;
   var expCount = 0;
   var incCount = 0;
   var pendingLearnCount = 0;
+  var dupItemCount = 0;
+  var diningPromptCount = 0;
   var lines = ['📋 <b>Pratinjau Transaksi</b>', ''];
 
   for (var i = 0; i < items.length; i++) {
@@ -3130,6 +3471,29 @@ function buildTelegramPreviewMessage_(items, usedApi) {
       '   ' + badge + ' · <b>' + escapeTelegramHtml_(formatLogCurrency(item.amount)) + '</b>',
       '   📅 ' + escapeTelegramHtml_(item.date) + (isInc ? '' : ' · 🏷 ' + escapeTelegramHtml_(item.category || 'Lainnya'))
     ];
+    if (item.dupMatches && item.dupMatches.length > 0) {
+      dupItemCount += 1;
+      var topMatch = item.dupMatches[0];
+      var warnTitle = topMatch.conf === 'high' ? 'Kemungkinan Duplikat' : 'Mirip';
+      var matchLabel = topMatch.src === 'draft'
+        ? ('item #' + ((topMatch.idx || 0) + 1) + ' di pratinjau ini')
+        : (topMatch.date + (topMatch.cat ? ' · ' + topMatch.cat : ''));
+      entryLines.push(
+        '   ⚠️ <b>' + warnTitle + ' (±' + DUPLICATE_DATE_WINDOW_DAYS_ + ' hr):</b> ' +
+        escapeTelegramHtml_(matchLabel) + ' · ' +
+        escapeTelegramHtml_(formatLogCurrency(topMatch.amt)) +
+        (topMatch.desc ? ' · "' + escapeTelegramHtml_(topMatch.desc) + '"' : '')
+      );
+      if ((item.dupTotal || item.dupMatches.length) > 1) {
+        entryLines.push('      <i>(' + escapeTelegramHtml_(topMatch.reason) + ', +' + ((item.dupTotal || item.dupMatches.length) - 1) + ' lainnya)</i>');
+      } else {
+        entryLines.push('      <i>(' + escapeTelegramHtml_(topMatch.reason) + ')</i>');
+      }
+    }
+    if (needsDiningModePromptGas_(item)) {
+      diningPromptCount += 1;
+      entryLines.push('   🍽 <i>Makan di tempat atau bungkus? Ketuk pilihan di bawah.</i>');
+    }
     if (!isInc && item.pendingLearnKeyword && item.category) {
       pendingLearnCount += 1;
       entryLines.push(
@@ -3151,6 +3515,12 @@ function buildTelegramPreviewMessage_(items, usedApi) {
   }
   if (incCount > 0) {
     lines.push('• Pemasukan (' + incCount + '): <b>' + escapeTelegramHtml_(formatLogCurrency(incTotal)) + '</b>');
+  }
+  if (dupItemCount > 0) {
+    lines.push('⚠️ <b>' + dupItemCount + ' transaksi terdeteksi mirip/duplikat (±' + DUPLICATE_DATE_WINDOW_DAYS_ + ' hari).</b> Ketuk <b>Edit</b> untuk menghapus jika dobel, atau lanjut <b>Simpan</b> jika berbeda.');
+  }
+  if (diningPromptCount > 0) {
+    lines.push('🍽 <b>' + diningPromptCount + ' transaksi makanan/minuman</b> belum ada keterangan <i>Makan di tempat</i> atau <i>Bungkus</i>.');
   }
   if (pendingLearnCount > 0) {
     lines.push('🏷 Kata kunci baru di atas akan otomatis disimpan ke keterangan kategori saat Anda ketuk <b>Simpan</b>.');
@@ -3517,16 +3887,43 @@ function buildTelegramSummaryPayload_(ss, mode) {
 function buildDraftPreviewPayload_(draftId, draft) {
   var items = (draft && draft.items) || [];
   var text = buildTelegramPreviewMessage_(items, draft && draft.usedApi);
-  var replyMarkup = {
-    inline_keyboard: [
-      [
-        { text: '✅ Simpan (' + items.length + ')', callback_data: 'd_sv:' + draftId },
-        { text: '✏️ Edit', callback_data: 'd_ed:' + draftId },
-        { text: '❌ Batal', callback_data: 'd_cn:' + draftId }
-      ]
-    ]
-  };
-  return { text: text, replyMarkup: replyMarkup };
+  var keyboard = [];
+  var diningIndices = [];
+  var mCount = 0;
+  var bCount = 0;
+  for (var p = 0; p < items.length; p++) {
+    if (isDiningModeControllableGas_(items[p])) {
+      diningIndices.push(p);
+      var dmTag = detectDiningModeFromDescriptionGas_(items[p].description);
+      if (dmTag === 'm') mCount += 1;
+      else if (dmTag === 'b') bCount += 1;
+    }
+  }
+  if (diningIndices.length >= 2) {
+    var allM = mCount === diningIndices.length;
+    var allB = bCount === diningIndices.length;
+    keyboard.push([
+      { text: (allM ? '✓ ' : '🍽 ') + 'Semua Makan di tempat', callback_data: 'd_dma:' + draftId + ':m' },
+      { text: (allB ? '✓ ' : '🥡 ') + 'Semua Bungkus', callback_data: 'd_dma:' + draftId + ':b' }
+    ]);
+  }
+  var addedDiningRows = 0;
+  for (var i = 0; i < diningIndices.length && addedDiningRows < 3; i++) {
+    var pi = diningIndices[i];
+    var curMode = detectDiningModeFromDescriptionGas_(items[pi].description);
+    var prefix = items.length > 1 ? ('#' + (pi + 1) + ' ') : '';
+    keyboard.push([
+      { text: (curMode === 'm' ? '✓ ' : '🍽 ') + prefix + 'Makan di tempat', callback_data: 'd_dm:' + draftId + ':' + pi + ':m' },
+      { text: (curMode === 'b' ? '✓ ' : '🥡 ') + prefix + 'Bungkus', callback_data: 'd_dm:' + draftId + ':' + pi + ':b' }
+    ]);
+    addedDiningRows += 1;
+  }
+  keyboard.push([
+    { text: '✅ Simpan (' + items.length + ')', callback_data: 'd_sv:' + draftId },
+    { text: '✏️ Edit', callback_data: 'd_ed:' + draftId },
+    { text: '❌ Batal', callback_data: 'd_cn:' + draftId }
+  ]);
+  return { text: text, replyMarkup: { inline_keyboard: keyboard } };
 }
 
 function buildDraftItemPickerPayload_(draftId, draft) {
@@ -3582,6 +3979,12 @@ function buildDraftItemEditorPayload_(draftId, draft, idx) {
         { text: '🗑 Hapus Item', callback_data: 'd_rm:' + draftId + ':' + idx }
       ];
   var keyboard = [row1, row2, row3];
+  if (needsDiningModePromptGas_(it)) {
+    keyboard.push([
+      { text: '🍽 Makan di tempat', callback_data: 'd_dm:' + draftId + ':' + idx + ':m' },
+      { text: '🥡 Bungkus', callback_data: 'd_dm:' + draftId + ':' + idx + ':b' }
+    ]);
+  }
   if (draft.items.length > 1) {
     keyboard.push([
       { text: '📋 Pilih Item Lain', callback_data: 'd_ed:' + draftId },
@@ -4233,7 +4636,7 @@ function handleTelegramCallbackQuery_(botToken, cq) {
   // Legacy + new Draft Preview callbacks
   var mappedOp = op === 'tg_save' ? 'd_sv' : (op === 'tg_cancel' ? 'd_cn' : op);
   var draftId = parts[1];
-  if (!/^(d_sv|d_cn|d_ed|d_bk|d_it|d_rm|d_tp|d_fn|d_sc|d_sd)$/.test(mappedOp) || !/^[A-Za-z0-9_-]{6,40}$/.test(draftId || '')) {
+  if (!/^(d_sv|d_cn|d_ed|d_bk|d_it|d_rm|d_tp|d_fn|d_sc|d_sd|d_dm|d_dma)$/.test(mappedOp) || !/^[A-Za-z0-9_-]{6,40}$/.test(draftId || '')) {
     answerCqSafe_(botToken, cqId, 'Aksi tombol tidak dikenali.');
     return;
   }
@@ -4278,6 +4681,8 @@ function handleTelegramCallbackQuery_(botToken, cq) {
       cache.remove(cacheKey);
       shouldCommitSave = mappedOp === 'd_sv';
     } else if (mappedOp === 'd_bk') {
+      annotateTelegramDraftDuplicates_(ss, draft.items);
+      cache.put(cacheKey, JSON.stringify(draft), 900);
       answerCqSafe_(botToken, cqId, '');
       renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
       return;
@@ -4288,6 +4693,31 @@ function handleTelegramCallbackQuery_(botToken, cq) {
       } else {
         renderInteractivePayload_(botToken, chatId, messageId, buildDraftItemPickerPayload_(draftId, draft));
       }
+      return;
+    } else if (mappedOp === 'd_dma') {
+      var allModeCode = parts[2] === 'm' ? 'm' : 'b';
+      var allModeLabel = allModeCode === 'm' ? 'Makan di tempat' : 'Bungkus';
+      var allDmRules = readCategoryRulesFromSheet_(ss);
+      var allMatchedCat = findDiningModeCategoryGas_(allModeCode, allDmRules);
+      var updatedCount = 0;
+      for (var di = 0; di < draft.items.length; di++) {
+        var curIt = draft.items[di];
+        if (!isDiningModeControllableGas_(curIt)) continue;
+        curIt.description = applyDiningModeToDescriptionGas_(curIt.description, allModeCode);
+        if (allMatchedCat && curIt.type !== 'pemasukan') {
+          curIt.category = allMatchedCat;
+        }
+        updatedCount += 1;
+      }
+      annotateTelegramDraftDuplicates_(ss, draft.items);
+      cache.put(cacheKey, JSON.stringify(draft), 900);
+      var allToast = updatedCount > 0
+        ? (allMatchedCat
+          ? updatedCount + ' item: ' + allModeLabel + ' · Kategori: ' + allMatchedCat
+          : updatedCount + ' item ditandai: ' + allModeLabel)
+        : 'Tidak ada item makanan yang perlu ditandai.';
+      answerCqSafe_(botToken, cqId, allToast);
+      renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
       return;
     } else {
       var itemIdx = Number(parts[2]);
@@ -4310,6 +4740,7 @@ function handleTelegramCallbackQuery_(botToken, cq) {
           editTelegramMessage_(botToken, chatId, messageId, '❌ <b>Pratinjau Dibatalkan</b>\n\nSemua item telah dihapus.', { inline_keyboard: [] });
           return;
         }
+        annotateTelegramDraftDuplicates_(ss, draft.items);
         cache.put(cacheKey, JSON.stringify(draft), 900);
         answerCqSafe_(botToken, cqId, 'Item dihapus dari pratinjau.');
         renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
@@ -4352,6 +4783,7 @@ function handleTelegramCallbackQuery_(botToken, cq) {
           dCatRules,
           draft.sourceText
         );
+        annotateTelegramDraftDuplicates_(ss, draft.items);
         cache.put(cacheKey, JSON.stringify(draft), 900);
         var cqMsg = targetDraftItem.pendingLearnKeyword
           ? 'Kategori diubah ke ' + dCatRules[dCatIdx].name + ' (+kata kunci: ' + targetDraftItem.pendingLearnKeyword + ')'
@@ -4364,8 +4796,30 @@ function handleTelegramCallbackQuery_(botToken, cq) {
       if (mappedOp === 'd_sd') {
         var offDays = Number(parts[3]) || 0;
         draft.items[itemIdx].date = getTzNowIso_(ss, offDays);
+        annotateTelegramDraftDuplicates_(ss, draft.items);
         cache.put(cacheKey, JSON.stringify(draft), 900);
         answerCqSafe_(botToken, cqId, 'Tanggal diubah ke ' + draft.items[itemIdx].date);
+        renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
+        return;
+      }
+
+      if (mappedOp === 'd_dm') {
+        var modeCode = parts[3] === 'm' ? 'm' : 'b';
+        var modeLabel = modeCode === 'm' ? 'Makan di tempat' : 'Bungkus';
+        var dmItem = draft.items[itemIdx];
+        dmItem.description = applyDiningModeToDescriptionGas_(dmItem.description, modeCode);
+        var dmToast = 'Ditandai: ' + modeLabel;
+        if (dmItem.type !== 'pemasukan') {
+          var dmRules = readCategoryRulesFromSheet_(ss);
+          var matchedCat = findDiningModeCategoryGas_(modeCode, dmRules);
+          if (matchedCat && matchedCat !== dmItem.category) {
+            dmItem.category = matchedCat;
+            dmToast = 'Ditandai: ' + modeLabel + ' · Kategori: ' + matchedCat;
+          }
+        }
+        annotateTelegramDraftDuplicates_(ss, draft.items);
+        cache.put(cacheKey, JSON.stringify(draft), 900);
+        answerCqSafe_(botToken, cqId, dmToast);
         renderInteractivePayload_(botToken, chatId, messageId, buildDraftPreviewPayload_(draftId, draft));
         return;
       }
@@ -4585,6 +5039,7 @@ function handleTelegramStateInput_(botToken, chatId, ss, rawText, state) {
       item.date = parsedDt;
     }
     clearTelegramChatState_(chatId);
+    annotateTelegramDraftDuplicates_(ss, draft.items);
     cache.put(cKey, JSON.stringify(draft), 900);
     var previewObj = buildDraftPreviewPayload_(state.draftId, draft);
     sendTelegramMessage_(botToken, chatId, previewObj.text, previewObj.replyMarkup);
@@ -4820,6 +5275,7 @@ function handleTelegramUpdate_(update, e, isPolling) {
           aiOriginalCategory: mSrc.type === 'pengeluaran' ? (mSrc.category || '') : ''
         });
       }
+      annotateTelegramDraftDuplicates_(ss, mediaDraftItems);
       var mediaDraftPayload = {
         chatId: chatId,
         createdAt: Date.now(),
@@ -4979,6 +5435,7 @@ function handleTelegramUpdate_(update, e, isPolling) {
       aiOriginalCategory: srcItem.type === 'pengeluaran' ? (srcItem.category || '') : ''
     });
   }
+  annotateTelegramDraftDuplicates_(ss, draftItems);
   var draftPayload = {
     chatId: chatId,
     createdAt: Date.now(),
@@ -6183,6 +6640,8 @@ function doPost(e) {
       return jsonOutput({
         ok: true,
         spreadsheetTitle: targetConfigSs.getName(),
+        spreadsheetUrl: targetConfigSs.getUrl(),
+        scriptEditorUrl: getAppsScriptEditorUrl_(),
         hasCustomSpreadsheetTarget: Boolean(rawSsInput),
         createdSheets: createdOnBind
       });
@@ -6208,6 +6667,8 @@ function doPost(e) {
       return jsonOutput({
         ok: true,
         spreadsheetTitle: ssInit.getName(),
+        spreadsheetUrl: ssInit.getUrl(),
+        scriptEditorUrl: getAppsScriptEditorUrl_(),
         createdSheets: createdInit
       });
     }
@@ -6226,6 +6687,8 @@ function doPost(e) {
         revision: computeDataRevision_(ssRead),
         spreadsheetTitle: ssRead.getName(),
         spreadsheetId: '',
+        spreadsheetUrl: ssRead.getUrl(),
+        scriptEditorUrl: getAppsScriptEditorUrl_(),
         hasCustomSpreadsheetTarget: Boolean(getScriptPropsMap()['TARGET_SPREADSHEET_ID']),
         categoryRows: readSheetDisplayRows(ssRead, 'KATEGORI', 2),
         aiRuleRows: readSheetDisplayRows(ssRead, AI_RULE_SHEET_NAME, 3),
@@ -6943,4 +7406,14 @@ function doPost(e) {
       error: 'Kesalahan di Google Apps Script: ' + String((err && err.message) || err || 'Unknown error')
     });
   }
+}
+
+function getAppsScriptEditorUrl_() {
+  try {
+    var sid = ScriptApp.getScriptId();
+    if (sid) {
+      return 'https://script.google.com/d/' + sid + '/edit';
+    }
+  } catch (errSid) {}
+  return '';
 }

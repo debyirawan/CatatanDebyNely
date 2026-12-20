@@ -68,6 +68,7 @@ const BRAND_ICON_OPTIONS: {
   key: BrandIconKey;
   label: string;
 }[] = [
+  { key: 'logo', label: 'Logo DN' },
   { key: 'wallet', label: 'Dompet' },
   { key: 'piggy', label: 'Celengan' },
   { key: 'store', label: 'Kas Toko' },
@@ -85,7 +86,21 @@ export const BrandAvatar: React.FC<{
   accentBgClass = 'bg-[#1E3A8A]',
   sizeClass = 'w-9 h-9',
 }) => {
-  const iconMap: Record<BrandIconKey, React.ReactNode> = {
+  if (brandIcon === 'logo') {
+    return (
+      <div
+        className={`${sizeClass} rounded-xl shrink-0 flex items-center justify-center overflow-hidden`}
+      >
+        <img
+          src="/brand-logo.png?v=2"
+          alt="Logo aplikasi"
+          className="w-full h-full object-contain"
+        />
+      </div>
+    );
+  }
+
+  const iconMap: Record<Exclude<BrandIconKey, 'logo'>, React.ReactNode> = {
     wallet: <Wallet className="w-4 h-4 text-white" />,
     piggy: <PiggyBank className="w-4 h-4 text-white" />,
     store: <Store className="w-4 h-4 text-white" />,

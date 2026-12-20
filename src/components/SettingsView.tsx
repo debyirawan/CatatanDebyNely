@@ -7,7 +7,9 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Code2,
   Cpu,
+  ExternalLink,
   Eye,
   EyeOff,
   FileSpreadsheet,
@@ -3916,6 +3918,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2 shrink-0">
+                {bootstrap?.spreadsheetUrl ? (
+                  <a
+                    href={bootstrap.spreadsheetUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap ${accent.primaryBtnClass}`}
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>Buka Spreadsheet</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    title="Salin kode terbaru & deploy ulang Apps Script (New version) untuk mengaktifkan tautan Buka Spreadsheet."
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-slate-400 bg-slate-100 border border-slate-200 rounded-xl whitespace-nowrap cursor-not-allowed"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                    <span>Buka Spreadsheet</span>
+                  </button>
+                )}
+                {bootstrap?.scriptEditorUrl ? (
+                  <a
+                    href={bootstrap.scriptEditorUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-xl hover:bg-slate-50 transition-colors whitespace-nowrap"
+                  >
+                    <Code2 className="w-4 h-4 shrink-0" />
+                    <span>Buka Apps Script</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    title="Salin kode terbaru & deploy ulang Apps Script (New version) untuk mengaktifkan tautan Buka Apps Script."
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] text-xs font-semibold text-slate-400 bg-slate-100 border border-slate-200 rounded-xl whitespace-nowrap cursor-not-allowed"
+                  >
+                    <Code2 className="w-4 h-4 shrink-0" />
+                    <span>Buka Apps Script</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleInitializeSheets()}
@@ -3943,6 +3987,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {(!bootstrap?.spreadsheetUrl || !bootstrap?.scriptEditorUrl) &&
+              bootstrap && (
+                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  Tautan <strong>Buka Spreadsheet</strong> dan{' '}
+                  <strong>Buka Apps Script</strong> akan aktif otomatis
+                  setelah Anda menyalin kode terbaru dari{' '}
+                  <strong>Setup Apps Script &amp; Bot</strong> dan Deploy ulang
+                  (Manage deployments → New version).
+                </p>
+              )}
 
             {/* Hubungkan / Ganti Spreadsheet Baru (Untuk Clone / Duplikasi) */}
             <form

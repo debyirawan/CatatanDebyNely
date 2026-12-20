@@ -13,6 +13,8 @@ import { CategoryCatalog, TransactionRecord } from '../types/finance';
 import { formatDisplayDate, formatIDR, getTodayISO } from '../lib/formatters';
 import { EASE_OUT_EXPO, SPRING_SHEET } from '../lib/motionPresets';
 import { CategoryIconBadge } from './CategoryIcon';
+import { SimpleSelect } from './SimpleSelect';
+import { SimpleDatePicker } from './SimpleDatePicker';
 
 export type BatchActionMode =
   | 'delete'
@@ -277,13 +279,12 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                         >
                           Tanggal Baru untuk {records.length} Transaksi
                         </label>
-                        <input
+                        <SimpleDatePicker
                           id="batch-new-date"
-                          type="date"
                           value={bulkDate}
-                          onChange={(e) => setBulkDate(e.target.value)}
-                          required
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[44px] text-sm font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                          onChange={(val) => setBulkDate(val)}
+                          ariaLabel="Tanggal baru"
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[44px] text-sm font-mono text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
                         />
                       </div>
 
@@ -319,19 +320,19 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                         >
                           Kategori Baru untuk {records.length} Pengeluaran
                         </label>
-                        <select
+                        <SimpleSelect
                           id="batch-new-category"
                           value={bulkCategory}
-                          onChange={(e) => setBulkCategory(e.target.value)}
-                          required
-                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[44px] text-sm text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                        >
-                          {categoryOptions.map((cat) => (
-                            <option key={cat} value={cat}>
-                              {cat}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setBulkCategory(val)}
+                          ariaLabel="Kategori Baru"
+                          searchable
+                          searchPlaceholder="Cari kategori..."
+                          options={categoryOptions.map((cat) => ({
+                            value: cat,
+                            label: cat,
+                          }))}
+                          className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 min-h-[44px] text-sm text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                        />
                       </div>
 
                       <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 bg-slate-50/70 max-h-60 overflow-y-auto">
@@ -367,12 +368,11 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
                           <div className="flex items-center gap-1.5">
-                            <input
-                              type="date"
+                            <SimpleDatePicker
                               value={bulkDate}
-                              onChange={(e) => setBulkDate(e.target.value)}
-                              aria-label="Tanggal seragam"
-                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono text-slate-900"
+                              onChange={(val) => setBulkDate(val)}
+                              ariaLabel="Tanggal seragam"
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono text-slate-900 min-w-[138px] hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
                             />
                             <button
                               type="button"
@@ -385,20 +385,18 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
 
                           {isExpenseList && (
                             <div className="flex items-center gap-1.5">
-                              <select
+                              <SimpleSelect
                                 value={bulkCategory}
-                                onChange={(e) =>
-                                  setBulkCategory(e.target.value)
-                                }
-                                aria-label="Kategori seragam"
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 max-w-[160px]"
-                              >
-                                {categoryOptions.map((cat) => (
-                                  <option key={cat} value={cat}>
-                                    {cat}
-                                  </option>
-                                ))}
-                              </select>
+                                onChange={(val) => setBulkCategory(val)}
+                                ariaLabel="Kategori seragam"
+                                searchable
+                                searchPlaceholder="Cari kategori..."
+                                options={categoryOptions.map((cat) => ({
+                                  value: cat,
+                                  label: cat,
+                                }))}
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 min-w-[130px] max-w-[170px] hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                              />
                               <button
                                 type="button"
                                 onClick={handleApplyQuickCategoryToAll}
@@ -471,11 +469,9 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                                   <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
                                     Tanggal
                                   </label>
-                                  <input
-                                    type="date"
+                                  <SimpleDatePicker
                                     value={draft.date}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
+                                    onChange={(val) => {
                                       setRowDrafts((prev) =>
                                         prev.map((item) =>
                                           item.id === record.id
@@ -484,8 +480,8 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                                         ),
                                       );
                                     }}
-                                    required
-                                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                                    ariaLabel="Tanggal baris"
+                                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
                                   />
                                 </div>
 
@@ -494,10 +490,9 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                                     <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
                                       Kategori
                                     </label>
-                                    <select
+                                    <SimpleSelect
                                       value={draft.category}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
+                                      onChange={(val) => {
                                         setRowDrafts((prev) =>
                                           prev.map((item) =>
                                             item.id === record.id
@@ -506,15 +501,15 @@ export const BatchMutationModal: React.FC<BatchMutationModalProps> = ({
                                           ),
                                         );
                                       }}
-                                      required
-                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                                    >
-                                      {categoryOptions.map((cat) => (
-                                        <option key={cat} value={cat}>
-                                          {cat}
-                                        </option>
-                                      ))}
-                                    </select>
+                                      ariaLabel="Kategori baris"
+                                      searchable
+                                      searchPlaceholder="Cari kategori..."
+                                      options={categoryOptions.map((cat) => ({
+                                        value: cat,
+                                        label: cat,
+                                      }))}
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 hover:border-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                                    />
                                   </div>
                                 )}
                               </div>

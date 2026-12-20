@@ -16,9 +16,11 @@ import {
   Pencil,
   Plus,
   Send,
+  ShoppingBag,
   Sparkles,
   Square,
   Trash2,
+  UtensilsCrossed,
   X,
 } from 'lucide-react';
 import {
@@ -27,10 +29,29 @@ import {
   CategoryRule,
   DraftTransaction,
   ParsedAITransaction,
+  TransactionRecord,
   TransactionType,
 } from '../types/finance';
+import {
+  detectDuplicatesForDrafts,
+  DUPLICATE_DATE_WINDOW_DAYS,
+} from '../lib/duplicateDetector';
+import {
+  applyDiningModeToDescription,
+  detectDiningModeFromCategory,
+  detectDiningModeFromDescription,
+  DiningMode,
+  findDiningModeCategory,
+  isDiningModeControllable,
+} from '../lib/diningMode';
 import { formatDisplayDate, formatIDR, getTodayISO } from '../lib/formatters';
-import { EASE_OUT_EXPO, SPRING_SHEET } from '../lib/motionPresets';
+import {
+  EASE_OUT_EXPO,
+  SPRING_SHEET,
+  TRANSITION_ROW,
+} from '../lib/motionPresets';
+import { SimpleSelect } from './SimpleSelect';
+import { SimpleDatePicker } from './SimpleDatePicker';
 import {
   clearLastUsedAiApi,
   getLastUsedAiApi,
@@ -52,6 +73,7 @@ interface TransactionDrawerProps {
   defaultType: TransactionType;
   categories: CategoryCatalog;
   aiRules?: AiInputRule[];
+  existingTransactions?: TransactionRecord[];
   appsScriptUrl?: string;
   isSaving: boolean;
   onClose: () => void;
@@ -302,6 +324,7 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   defaultType,
   categories,
   aiRules,
+  existingTransactions = [],
   appsScriptUrl,
   isSaving,
   onClose,
@@ -332,7 +355,14 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   const [voiceMode, setVoiceMode] = useState<'speech' | 'recorder' | null>(null);
   const [voiceElapsedSec, setVoiceElapsedSec] = useState(0);
   const [receiptPreviewUrl, setReceiptPreviewUrl] = useState<string | null>(null);
+  const [dismissedDiningIds, setDismissedDiningIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [expandedAiNoteIds, setExpandedAiNoteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const abortControllerRef = useRef<AbortController | null>(null);
+  const lastAiBatchIdsRef = useRef<Set<string>>(new Set());
   const aiTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const receiptFileInputRef = useRef<HTMLInputElement | null>(null);
   const panelRef = useRef<HTMLFormElement | null>(null);
@@ -395,11 +425,14 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       setAiInput('');
       setIsAiInputFocused(false);
       setLastSentAiText('');
+      lastAiBatchIdsRef.current = new Set();
       setAiNotice(null);
       setAiError(null);
       setFormError(null);
       setConfirmAction(null);
       setReceiptPreviewUrl(null);
+      setDismissedDiningIds(new Set());
+      setExpandedAiNoteIds(new Set());
       cleanupVoiceSession(true);
       clearLastUsedAiApi();
       warmAiBackend(appsScriptUrl);
@@ -411,7 +444,10 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
       setAiElapsedSec(0);
       setIsAiInputFocused(false);
       setLastSentAiText('');
+      lastAiBatchIdsRef.current = new Set();
       setReceiptPreviewUrl(null);
+      setDismissedDiningIds(new Set());
+      setExpandedAiNoteIds(new Set());
       clearLastUsedAiApi();
       setConfirmAction(null);
       setLearnItems([]);
@@ -571,14 +607,43 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
 
   const handleEditLastSentText = () => {
     if (!lastSentAiText) return;
-    setAiInput(lastSentAiText);
+    const textToRestore = lastSentAiText;
+    const batchIds = lastAiBatchIdsRef.current;
+
+    const removedCount = drafts.filter((row) =>
+      batchIds.size > 0
+        ? batchIds.has(row.tempId)
+        : row.aiSourceText === textToRestore,
+    ).length;
+
+    if (removedCount > 0) {
+      setDrafts((prev) => {
+        const remaining = prev.filter((row) =>
+          batchIds.size > 0
+            ? !batchIds.has(row.tempId)
+            : row.aiSourceText !== textToRestore,
+        );
+        return remaining.length > 0
+          ? remaining
+          : [createDraftRow(defaultType, categories)];
+      });
+    }
+
+    lastAiBatchIdsRef.current = new Set();
+    setLastSentAiText('');
+    setAiInput(textToRestore);
     setAiError(null);
-    setAiNotice(null);
+    setFormError(null);
+    setAiNotice(
+      removedCount > 0
+        ? `${removedCount} baris dari teks terakhir dihapus dari draf. Silakan perbaiki lalu kirim ulang.`
+        : null,
+    );
     window.requestAnimationFrame(() => {
       const el = aiTextareaRef.current;
       if (el) {
         el.focus();
-        const len = lastSentAiText.length;
+        const len = textToRestore.length;
         el.setSelectionRange(len, len);
       }
     });
@@ -640,6 +705,87 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
   const hasUnsavedInput =
     nonEmptyDrafts.length > 0 || Boolean(aiInput.trim()) || drafts.length > 1;
 
+  const duplicatesByTempId = useMemo(
+    () => detectDuplicatesForDrafts(drafts, existingTransactions),
+    [drafts, existingTransactions],
+  );
+
+  const flaggedDraftCount = useMemo(
+    () => Object.keys(duplicatesByTempId).length,
+    [duplicatesByTempId],
+  );
+
+  const highConfidenceDuplicateCount = useMemo(
+    () =>
+      Object.values(duplicatesByTempId).filter((list) =>
+        list.some((m) => m.confidence === 'high'),
+      ).length,
+    [duplicatesByTempId],
+  );
+
+  const diningControllableDrafts = useMemo(
+    () =>
+      drafts.filter(
+        (d) =>
+          !dismissedDiningIds.has(d.tempId) && isDiningModeControllable(d),
+      ),
+    [drafts, dismissedDiningIds],
+  );
+
+  const diningStats = useMemo(() => {
+    let dineInCount = 0;
+    let takeawayCount = 0;
+    let unsetCount = 0;
+    for (const row of diningControllableDrafts) {
+      const descMode = detectDiningModeFromDescription(row.description);
+      if (descMode === 'makan di tempat') dineInCount += 1;
+      else if (descMode === 'bungkus') takeawayCount += 1;
+      else unsetCount += 1;
+    }
+    const total = diningControllableDrafts.length;
+    return {
+      total,
+      dineInCount,
+      takeawayCount,
+      unsetCount,
+      allDineIn: total > 0 && dineInCount === total,
+      allTakeaway: total > 0 && takeawayCount === total,
+    };
+  }, [diningControllableDrafts]);
+
+  const applyDiningModeToRow = (row: DraftTransaction, mode: DiningMode) => {
+    const matchedCat = findDiningModeCategory(mode, categories.rules);
+    const nextDesc = applyDiningModeToDescription(row.description, mode);
+    handleUpdateRow(row.tempId, {
+      description: nextDesc,
+      ...(matchedCat ? { category: matchedCat } : {}),
+    });
+    if (matchedCat && matchedCat !== row.category) {
+      setAiNotice(`Kategori otomatis diubah ke "${matchedCat}".`);
+    }
+  };
+
+  const applyDiningModeToAllPending = (mode: DiningMode) => {
+    const matchedCat = findDiningModeCategory(mode, categories.rules);
+    const targetIds = new Set(diningControllableDrafts.map((d) => d.tempId));
+    if (targetIds.size === 0) return;
+    setDrafts((prev) =>
+      prev.map((row) => {
+        if (!targetIds.has(row.tempId)) return row;
+        return {
+          ...row,
+          description: applyDiningModeToDescription(row.description, mode),
+          ...(matchedCat ? { category: matchedCat } : {}),
+        };
+      }),
+    );
+    if (matchedCat) {
+      setAiNotice(
+        `${targetIds.size} transaksi ditandai & kategori diubah ke "${matchedCat}".`,
+      );
+    }
+  };
+
   const handleRequestDismiss = () => {
     if (isSaving) return;
     if (hasUnsavedInput) {
@@ -667,6 +813,8 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
         item.type === 'pengeluaran' ? item.category : undefined,
       aiSourceText: sourceText,
     }));
+
+    lastAiBatchIdsRef.current = new Set(newDrafts.map((d) => d.tempId));
 
     setDrafts((prev) => {
       const hasOnlyEmptyStarter = prev.length === 1 && isRowEmpty(prev[0]);
@@ -1270,23 +1418,41 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                   </button>
                 </div>
 
-                <div className="space-y-2">
+                <div className="space-y-1.5">
+                  <AnimatePresence initial={false}>
                   {drafts.map((row, idx) => {
                     const categoryOptions = getCategoryOptions(row.category);
                     const isExpense = row.type === 'pengeluaran';
                     const numericAmount = Number(row.amount);
+                    const rowDuplicates = duplicatesByTempId[row.tempId] || [];
+                    const hasHighDuplicate = rowDuplicates.some(
+                      (m) => m.confidence === 'high',
+                    );
+                    const isAiExpanded = expandedAiNoteIds.has(row.tempId);
 
                     return (
-                      <div
+                      <motion.div
                         key={row.tempId}
-                        className="bg-white border border-slate-200 rounded-xl p-2.5 space-y-2"
+                        layout="position"
+                        initial={{ opacity: 0, y: 6, scale: 0.99 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                        transition={TRANSITION_ROW}
+                        className={`bk-card-smooth bg-white border rounded-xl px-2.5 py-2 space-y-1.5 ${
+                          hasHighDuplicate
+                            ? 'border-amber-400 ring-1 ring-amber-200/80'
+                            : rowDuplicates.length > 0
+                              ? 'border-amber-300'
+                              : 'border-slate-200'
+                        }`}
                       >
-                        <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-100">
+                        {/* Minimalist Single-Line Header */}
+                        <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-mono text-[11px] font-semibold text-slate-500 shrink-0">
+                            <span className="font-mono text-[10px] font-semibold text-slate-400 shrink-0">
                               #{idx + 1}
                             </span>
-                            <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-lg">
+                            <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-md">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1294,13 +1460,13 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                                     type: 'pengeluaran',
                                   })
                                 }
-                                className={`px-2 py-1 min-h-[28px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                                className={`px-1.5 py-0.5 min-h-[22px] text-[10px] font-semibold rounded transition-colors whitespace-nowrap ${
                                   isExpense
                                     ? 'bg-white text-red-700 shadow-xs'
-                                    : 'text-slate-600'
+                                    : 'text-slate-500'
                                 }`}
                               >
-                                Pengeluaran
+                                Keluar
                               </button>
                               <button
                                 type="button"
@@ -1309,146 +1475,178 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                                     type: 'pemasukan',
                                   })
                                 }
-                                className={`px-2 py-1 min-h-[28px] text-[11px] font-semibold rounded-md transition-colors whitespace-nowrap ${
+                                className={`px-1.5 py-0.5 min-h-[22px] text-[10px] font-semibold rounded transition-colors whitespace-nowrap ${
                                   !isExpense
                                     ? 'bg-white text-emerald-700 shadow-xs'
-                                    : 'text-slate-600'
+                                    : 'text-slate-500'
                                 }`}
                               >
-                                Pemasukan
+                                Masuk
                               </button>
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-0.5 shrink-0">
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span
+                              className={`font-mono tabular-nums text-[11px] font-semibold mr-0.5 ${
+                                isExpense ? 'text-red-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {Number.isFinite(numericAmount) &&
+                              numericAmount > 0
+                                ? formatIDR(numericAmount)
+                                : 'Rp0'}
+                            </span>
                             <button
                               type="button"
                               onClick={() => handleDuplicateRow(row)}
                               title="Duplikat baris ini"
                               aria-label="Duplikat baris"
-                              className="min-h-[30px] min-w-[30px] flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+                              className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-md transition-colors"
                             >
-                              <Copy className="w-3.5 h-3.5" />
+                              <Copy className="w-3 h-3" />
                             </button>
                             <button
                               type="button"
                               onClick={() => handleRemoveRow(row.tempId)}
                               title="Hapus baris ini"
                               aria-label="Hapus baris"
-                              className="min-h-[30px] min-w-[30px] flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
+                              className="w-6 h-6 flex items-center justify-center text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="w-3 h-3" />
                             </button>
                           </div>
                         </div>
 
+                        {/* AI Note Strip (Top, tap to expand) */}
                         {row.aiNote && (
-                          <div className="flex items-start gap-1.5 rounded-lg border border-blue-100 bg-blue-50/70 px-2.5 py-1.5 text-[11px] text-[#1E3A8A] bk-accent-soft leading-snug">
-                            <Sparkles className="w-3 h-3 mt-0.5 shrink-0" />
-                            <span>
-                              <strong className="font-semibold">AI:</strong>{' '}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedAiNoteIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(row.tempId)) next.delete(row.tempId);
+                                else next.add(row.tempId);
+                                return next;
+                              })
+                            }
+                            className="w-full text-left flex items-start gap-1.5 rounded-md bg-blue-50/70 px-2 py-1 text-[10.5px] text-[#1E3A8A] bk-accent-soft leading-snug hover:bg-blue-50 transition-colors"
+                          >
+                            <Sparkles className="w-2.5 h-2.5 mt-0.5 shrink-0" />
+                            <span className={isAiExpanded ? '' : 'truncate'}>
                               {row.aiNote}
                             </span>
+                          </button>
+                        )}
+
+                        {/* Compact Duplicate Warning Strip (Top) */}
+                        {rowDuplicates.length > 0 && (
+                          <div
+                            role="status"
+                            className={`flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-[10.5px] ${
+                              hasHighDuplicate
+                                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                                : 'border-amber-200 bg-amber-50/75 text-amber-900'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                              <span className="truncate leading-snug">
+                                <strong className="font-semibold">
+                                  {hasHighDuplicate ? 'Duplikat' : 'Mirip'}:
+                                </strong>{' '}
+                                {rowDuplicates[0].source === 'draft'
+                                  ? `baris #${(rowDuplicates[0].draftIndex ?? 0) + 1}`
+                                  : formatDisplayDate(rowDuplicates[0].date)}
+                                {rowDuplicates[0].description
+                                  ? ` · ${rowDuplicates[0].description}`
+                                  : ''}
+                                {rowDuplicates.length > 1
+                                  ? ` (+${rowDuplicates.length - 1})`
+                                  : ''}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveRow(row.tempId)}
+                              className="shrink-0 px-1.5 py-0.5 rounded border border-amber-300 bg-white hover:bg-red-50 hover:text-red-700 text-[10px] font-semibold text-amber-900 transition-colors"
+                            >
+                              Hapus
+                            </button>
                           </div>
                         )}
 
-                        <div className="grid grid-cols-2 sm:grid-cols-12 gap-2">
-                          <div className="col-span-1 sm:col-span-6">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
-                              Tanggal (Kolom A)
-                            </label>
-                            <input
-                              type="date"
-                              value={row.date}
-                              onChange={(e) =>
-                                handleUpdateRow(row.tempId, {
-                                  date: e.target.value,
-                                })
-                              }
-                              required
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                            />
-                          </div>
-
-                          <div className="col-span-1 sm:col-span-6">
-                            <div className="flex items-center justify-between mb-0.5 gap-1">
-                              <label className="block text-[11px] font-medium text-slate-600 truncate">
-                                Nominal ({isExpense ? 'Kolom D' : 'Kolom C'})
-                              </label>
-                              <span className="text-[10px] font-mono tabular-nums text-slate-500 shrink-0">
-                                {Number.isFinite(numericAmount) &&
-                                numericAmount > 0
-                                  ? formatIDR(numericAmount)
-                                  : 'Rp0'}
-                              </span>
-                            </div>
-                            <input
-                              type="number"
-                              inputMode="numeric"
-                              min={1}
-                              step="any"
-                              value={row.amount}
-                              onChange={(e) =>
-                                handleUpdateRow(row.tempId, {
-                                  amount: e.target.value,
-                                })
-                              }
-                              placeholder="15000"
-                              required
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs font-mono tabular-nums text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                            />
-                          </div>
+                        {/* Compact 2-Line Input Grid */}
+                        <div className="grid grid-cols-12 gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Keterangan transaksi"
+                            value={row.description}
+                            onChange={(e) =>
+                              handleUpdateRow(row.tempId, {
+                                description: e.target.value,
+                              })
+                            }
+                            placeholder="Keterangan"
+                            className="col-span-7 rounded-lg border border-slate-200 bg-slate-50/40 focus:bg-white px-2 py-1 min-h-[32px] text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            aria-label="Nominal transaksi"
+                            inputMode="numeric"
+                            min={1}
+                            step="any"
+                            value={row.amount}
+                            onChange={(e) =>
+                              handleUpdateRow(row.tempId, {
+                                amount: e.target.value,
+                              })
+                            }
+                            placeholder="Nominal"
+                            required
+                            className="col-span-5 rounded-lg border border-slate-200 bg-slate-50/40 focus:bg-white px-2 py-1 min-h-[32px] text-xs font-mono tabular-nums text-right text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
+                          />
 
                           {isExpense ? (
-                            <div className="col-span-2 sm:col-span-6">
-                              <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
-                                Kategori (Kolom A)
-                              </label>
-                              <select
+                            <div className="col-span-7 min-w-0">
+                              <SimpleSelect
+                                ariaLabel="Kategori transaksi"
+                                searchable
+                                searchPlaceholder="Cari kategori..."
                                 value={row.category}
-                                onChange={(e) =>
-                                  handleUpdateRow(row.tempId, {
-                                    category: e.target.value,
-                                  })
+                                onChange={(val) =>
+                                  handleUpdateRow(row.tempId, { category: val })
                                 }
-                                required
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
-                              >
-                                {categoryOptions.map((cat) => (
-                                  <option key={cat} value={cat}>
-                                    {cat}
-                                  </option>
-                                ))}
-                              </select>
+                                options={categoryOptions.map((cat) => ({
+                                  value: cat,
+                                  label: cat,
+                                }))}
+                                placeholder="Kategori"
+                                className="w-full rounded-lg border border-slate-200 bg-slate-50/40 hover:bg-white px-2 py-1 min-h-[32px] text-xs text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                              />
                             </div>
                           ) : (
-                            <div className="col-span-2 sm:col-span-6 flex items-end">
-                              <div className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 min-h-[34px] flex items-center text-[11px] text-slate-500">
-                                Pemasukan tanpa kategori
-                              </div>
+                            <div className="col-span-7 rounded-lg border border-dashed border-slate-200 bg-slate-50/50 px-2 py-1 min-h-[32px] flex items-center text-[11px] text-slate-400">
+                              Pemasukan (tanpa kategori)
                             </div>
                           )}
 
-                          <div className="col-span-2 sm:col-span-6">
-                            <label className="block text-[11px] font-medium text-slate-600 mb-0.5">
-                              Keterangan (Kolom B)
-                            </label>
-                            <input
-                              type="text"
-                              value={row.description}
-                              onChange={(e) =>
-                                handleUpdateRow(row.tempId, {
-                                  description: e.target.value,
-                                })
+                          <div className="col-span-5 min-w-0">
+                            <SimpleDatePicker
+                              ariaLabel="Tanggal transaksi"
+                              align="right"
+                              value={row.date}
+                              onChange={(val) =>
+                                handleUpdateRow(row.tempId, { date: val })
                               }
-                              placeholder="Catatan singkat"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 min-h-[34px] text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50/40 hover:bg-white px-1.5 py-1 min-h-[32px] text-[11px] font-mono text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
                             />
                           </div>
                         </div>
-                      </div>
+                      </motion.div>
                     );
                   })}
+                  </AnimatePresence>
                 </div>
 
                 <button
@@ -1771,6 +1969,95 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                             )}
                           </span>
                         </div>
+
+                        {flaggedDraftCount > 0 && (
+                          <div
+                            role="alert"
+                            className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+                          >
+                            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-600" />
+                            <div className="leading-snug">
+                              <strong className="font-semibold">
+                                Terdeteksi {flaggedDraftCount} baris{' '}
+                                {highConfidenceDuplicateCount > 0
+                                  ? 'kemungkinan duplikat'
+                                  : 'mirip'}
+                              </strong>{' '}
+                              dalam rentang ±{DUPLICATE_DATE_WINDOW_DAYS} hari.
+                              Anda tetap bisa melanjutkan jika memang transaksi
+                              berbeda, atau kembali untuk menghapus baris yang
+                              dobel.
+                            </div>
+                          </div>
+                        )}
+
+                        {diningStats.total >= 2 && (
+                          <div
+                            role="region"
+                            aria-label="Pilihan makan di tempat atau bungkus untuk semua"
+                            className="rounded-xl border border-sky-200 bg-sky-50/90 px-3 py-2.5 space-y-2 text-xs text-sky-950"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <UtensilsCrossed className="w-3.5 h-3.5 shrink-0 text-sky-600" />
+                                <span className="font-semibold truncate">
+                                  {diningStats.allDineIn
+                                    ? `Semua ${diningStats.total} item: Makan di tempat`
+                                    : diningStats.allTakeaway
+                                      ? `Semua ${diningStats.total} item: Bungkus`
+                                      : diningStats.unsetCount === diningStats.total
+                                        ? `${diningStats.total} transaksi makanan/minuman belum dipilih`
+                                        : `${diningStats.total} item · ${diningStats.dineInCount} di tempat, ${diningStats.takeawayCount} bungkus${diningStats.unsetCount > 0 ? `, ${diningStats.unsetCount} belum` : ''}`}
+                                </span>
+                              </div>
+                              {(diningStats.allDineIn || diningStats.allTakeaway) && (
+                                <span className="text-[10px] text-sky-700 shrink-0">
+                                  Ketuk untuk ganti
+                                </span>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                aria-pressed={diningStats.allDineIn}
+                                onClick={() =>
+                                  applyDiningModeToAllPending('makan di tempat')
+                                }
+                                className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border text-[11px] font-semibold transition-colors ${
+                                  diningStats.allDineIn
+                                    ? 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700 shadow-xs'
+                                    : 'border-sky-300 bg-white hover:bg-sky-100 text-sky-900'
+                                }`}
+                              >
+                                {diningStats.allDineIn ? (
+                                  <Check className="w-3.5 h-3.5 text-white shrink-0" />
+                                ) : (
+                                  <UtensilsCrossed className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                                )}
+                                <span>Semua Makan di tempat</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={diningStats.allTakeaway}
+                                onClick={() =>
+                                  applyDiningModeToAllPending('bungkus')
+                                }
+                                className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 min-h-[34px] rounded-lg border text-[11px] font-semibold transition-colors ${
+                                  diningStats.allTakeaway
+                                    ? 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700 shadow-xs'
+                                    : 'border-sky-300 bg-white hover:bg-sky-100 text-sky-900'
+                                }`}
+                              >
+                                {diningStats.allTakeaway ? (
+                                  <Check className="w-3.5 h-3.5 text-white shrink-0" />
+                                ) : (
+                                  <ShoppingBag className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                                )}
+                                <span>Semua Bungkus</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </>
                     ) : (
                       <p className="text-sm text-slate-600 leading-relaxed">
@@ -1788,10 +2075,17 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                         ).map((row, idx) => {
                           const isExp = row.type === 'pengeluaran';
                           const numAmt = Number(row.amount) || 0;
+                          const rowDupes =
+                            confirmAction === 'save'
+                              ? duplicatesByTempId[row.tempId] || []
+                              : [];
+                          const topDupe = rowDupes[0] || null;
                           return (
                             <div
                               key={row.tempId}
-                              className="p-3 space-y-1 text-xs"
+                              className={`p-3 space-y-1 text-xs ${
+                                topDupe ? 'bg-amber-50/60' : ''
+                              }`}
                             >
                               <div className="flex items-center justify-between gap-3">
                                 <div className="flex items-center gap-2 min-w-0">
@@ -1828,21 +2122,154 @@ export const TransactionDrawer: React.FC<TransactionDrawerProps> = ({
                                 </span>
                               </div>
 
-                              {isExp && row.category && (
-                                <div className="flex items-center gap-1.5 text-xs text-slate-700">
-                                  <CategoryIconBadge
-                                    category={row.category}
-                                    size="sm"
-                                  />
-                                  <span className="font-medium break-words">
-                                    {row.category}
-                                  </span>
-                                </div>
+                              {isExp && (
+                                confirmAction === 'save' ? (
+                                  <div className="flex items-center gap-1.5 text-xs text-slate-700 pt-0.5">
+                                    <CategoryIconBadge
+                                      category={row.category || 'Lainnya'}
+                                      size="sm"
+                                    />
+                                    <div className="min-w-0 flex-1 max-w-[230px]">
+                                      <SimpleSelect
+                                        ariaLabel={`Ganti kategori baris #${idx + 1}`}
+                                        searchable
+                                        searchPlaceholder="Cari kategori..."
+                                        value={row.category}
+                                        onChange={(val) =>
+                                          handleUpdateRow(row.tempId, {
+                                            category: val,
+                                          })
+                                        }
+                                        options={getCategoryOptions(
+                                          row.category,
+                                        ).map((cat) => ({
+                                          value: cat,
+                                          label: cat,
+                                        }))}
+                                        placeholder="Pilih kategori"
+                                        className="w-full rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-white hover:border-slate-300 px-2 py-1 min-h-[30px] text-xs font-medium text-slate-800 focus:border-[#1E3A8A] focus:outline-none"
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  row.category && (
+                                    <div className="flex items-center gap-1.5 text-xs text-slate-700">
+                                      <CategoryIconBadge
+                                        category={row.category}
+                                        size="sm"
+                                      />
+                                      <span className="font-medium break-words">
+                                        {row.category}
+                                      </span>
+                                    </div>
+                                  )
+                                )
                               )}
 
                               <p className="text-xs text-slate-600 break-words">
                                 Keterangan: {row.description.trim() || '—'}
                               </p>
+
+                              {confirmAction === 'save' &&
+                                !dismissedDiningIds.has(row.tempId) &&
+                                isDiningModeControllable(row) && (() => {
+                                  const selectedDescMode =
+                                    detectDiningModeFromDescription(
+                                      row.description,
+                                    );
+                                  const activeCategoryMode =
+                                    detectDiningModeFromCategory(row.category);
+                                  const effectiveMode =
+                                    selectedDescMode || activeCategoryMode;
+                                  return (
+                                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-sky-200 bg-sky-50/85 px-2.5 py-1.5 text-[11px] text-sky-950">
+                                      <div className="flex items-center gap-1 min-w-0">
+                                        <UtensilsCrossed className="w-3 h-3 shrink-0 text-sky-600" />
+                                        <span className="font-medium truncate">
+                                          {selectedDescMode
+                                            ? 'Pilihan:'
+                                            : 'Jenis makan:'}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {(
+                                          [
+                                            'makan di tempat',
+                                            'bungkus',
+                                          ] as DiningMode[]
+                                        ).map((mode) => {
+                                          const isActiveMode =
+                                            effectiveMode === mode;
+                                          return (
+                                            <button
+                                              key={mode}
+                                              type="button"
+                                              aria-pressed={isActiveMode}
+                                              onClick={() =>
+                                                applyDiningModeToRow(row, mode)
+                                              }
+                                              className={`inline-flex items-center gap-1 px-2 py-0.5 min-h-[26px] rounded-md border text-[10.5px] font-semibold transition-colors ${
+                                                isActiveMode
+                                                  ? 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700'
+                                                  : 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100'
+                                              }`}
+                                            >
+                                              {isActiveMode ? (
+                                                <Check className="w-2.5 h-2.5 text-white shrink-0" />
+                                              ) : mode === 'makan di tempat' ? (
+                                                <UtensilsCrossed className="w-2.5 h-2.5 text-sky-600 shrink-0" />
+                                              ) : (
+                                                <ShoppingBag className="w-2.5 h-2.5 text-sky-600 shrink-0" />
+                                              )}
+                                              <span>
+                                                {mode === 'makan di tempat'
+                                                  ? 'Makan di tempat'
+                                                  : 'Bungkus'}
+                                              </span>
+                                            </button>
+                                          );
+                                        })}
+                                        <button
+                                          type="button"
+                                          aria-label="Lewati pilihan makan"
+                                          onClick={() =>
+                                            setDismissedDiningIds((prev) => {
+                                              const next = new Set(prev);
+                                              next.add(row.tempId);
+                                              return next;
+                                            })
+                                          }
+                                          className="w-5 h-5 inline-flex items-center justify-center rounded text-sky-600 hover:bg-sky-100 transition-colors"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
+
+                              {topDupe && (
+                                <div className="mt-1 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                                  <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600" />
+                                  <span className="leading-snug">
+                                    <strong>
+                                      {topDupe.confidence === 'high'
+                                        ? 'Mirip sekali:'
+                                        : 'Mirip:'}
+                                    </strong>{' '}
+                                    {topDupe.source === 'draft'
+                                      ? `Baris #${(topDupe.draftIndex ?? 0) + 1} di draf ini`
+                                      : formatDisplayDate(topDupe.date)}
+                                    {topDupe.description
+                                      ? ` · "${topDupe.description}"`
+                                      : ''}
+                                    {` · ${formatIDR(topDupe.amount)}`}
+                                    {rowDupes.length > 1
+                                      ? ` (+${rowDupes.length - 1} lainnya)`
+                                      : ''}
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           );
                         })}

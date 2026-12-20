@@ -19,26 +19,20 @@ const pwaManifest = {
   background_color: '#F8FAFC',
   icons: [
     {
-      src: '/pwa-192x192.png',
+      src: '/pwa-192x192.png?v=2',
       sizes: '192x192',
       type: 'image/png',
     },
     {
-      src: '/pwa-512x512.png',
+      src: '/pwa-512x512.png?v=2',
       sizes: '512x512',
       type: 'image/png',
     },
     {
-      src: '/pwa-maskable-512x512.png',
+      src: '/pwa-maskable-512x512.png?v=2',
       sizes: '512x512',
       type: 'image/png',
       purpose: 'maskable',
-    },
-    {
-      src: '/icon.svg',
-      sizes: 'any',
-      type: 'image/svg+xml',
-      purpose: 'any',
     },
   ],
 };
@@ -53,7 +47,8 @@ export default defineConfig(() => {
         manifestFilename: 'manifest.json',
         injectRegister: 'auto',
         includeAssets: [
-          'icon.svg',
+          'favicon.png',
+          'brand-logo.png',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -95,7 +90,7 @@ export default defineConfig(() => {
         apply: 'serve',
         configureServer(server) {
           server.middlewares.use((req, res, next) => {
-            if (req.url === '/manifest.json') {
+            if ((req.url || '').split('?')[0] === '/manifest.json') {
               res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
               res.end(JSON.stringify(pwaManifest, null, 2));
               return;
